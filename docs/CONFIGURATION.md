@@ -1,6 +1,8 @@
 # Configuration Reference
 
-Config is TOML. BugRaiser reads, in increasing priority:
+This reference describes the planned TOML configuration. The current executable does not load TOML files; it reads only `BUGRAISER_DATABASE` and `BUGRAISER_PORT` from the environment. CLI flags configure individual commands.
+
+When TOML loading is implemented, config will be read in this order:
 
 1. `~/.config/bugraiser/config.toml` (user)
 2. `./bugraiser.toml` (project)
@@ -77,7 +79,9 @@ audit_log = "~/.local/share/bugraiser/audit.jsonl"
 
 Safety settings marked above are developer-overridable only in debug builds, so tests can run. This is a guard against accidental misconfiguration, not a security boundary: anyone can compile their own build, which is why the license and Responsible Use Policy matter.
 
-## CLI commands
+## Planned CLI commands
+
+The current executable supports `serve`, `findings add`, `findings list`, and `findings review`. The commands below are design targets and are not available yet.
 
 | Command | Purpose |
 |---|---|

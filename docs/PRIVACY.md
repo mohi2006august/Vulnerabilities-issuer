@@ -1,54 +1,21 @@
 # Privacy and Data Handling
 
-> This is a technical description of what BugRaiser does with data. It is not legal advice. If you operate it for an organization, check your obligations under laws such as GDPR or India's DPDP Act.
+This document describes the current early implementation. Planned scanners and reporting adapters are not implemented and do not yet send data.
 
-## 1. Telemetry
+## Local data
 
-**None.** BugRaiser sends no analytics, crash reports, or usage statistics. Any future opt-in telemetry would be off by default and documented here first.
+The CLI and local API store findings and audit events in SQLite. The default file is `bugraiser.db` in the current directory; set `BUGRAISER_DATABASE` to choose another path. On Unix, the database file is set to mode `0600`. On Windows, it inherits the access-control rules of its directory. Keep the database in a directory accessible only to its intended users.
 
-## 2. What is stored locally
+Stored finding fields are title, target, scanner, component, severity, status, and creation time. The audit table records finding creation and review decisions. The current version does not store evidence files, configuration, identity details, or scan authorization documents.
 
-| Data | Where | Notes |
-|---|---|---|
-| Config | `~/.config/bugraiser/config.toml` | Your name and contact email; no secrets |
-| Findings and evidence | `~/.local/share/bugraiser/` | Created with permissions `0600`; redacted before writing |
-| Audit log | `~/.local/share/bugraiser/audit.jsonl` | Actions, targets, timestamps, authorization references |
-| Cloned repositories | Temporary work directory | Deleted after the scan unless `--keep-work` is set |
+Common bearer tokens, selected provider-token formats, and values assigned to fields named `api_key`, `access_token`, `client_secret`, `secret`, `password`, or `token` are redacted before a finding is stored. Pattern-based redaction cannot recognize every secret format. Avoid placing credentials, personal data, or confidential evidence in finding fields.
 
-Paths follow platform conventions on Windows and macOS.
+The current CLI makes no external network requests. `bugraiser serve` listens on `127.0.0.1` and accepts local HTTP requests. Scanning, external vulnerability lookups, telemetry, and report submission are not implemented.
 
-## 3. What leaves your machine
+## Deletion
 
-| Destination | What is sent | When |
-|---|---|---|
-| Target (repo host or website) | Normal requests with the identified `User-Agent` | During scans |
-| OSV, NVD, GitHub Advisory DB | Package names and versions (and sometimes hashes) | Dependency checks and deduplication |
-| GitHub / GitLab APIs | Search queries for duplicates; the report when you approve it | Deduplication and submission |
-| SMTP server | The report email you approved | Submission by email |
-| Anything else | Nothing | Never |
+Stop the API and delete the SQLite database file to remove findings and audit events. There is no retention or purge command yet. Back up the database first if you need to preserve findings.
 
-Offline mode (`--offline`) uses a local vulnerability database snapshot and disables submission.
+## Planned behavior
 
-## 4. Secrets and personal data
-
-- Secrets found in a target are **not stored**. Findings keep the type and location only.
-- The redaction layer masks tokens, keys, passwords, and email addresses in logs and evidence.
-- If you find personal data in a target, stop, do not collect it, and report the exposure only. See `RESPONSIBLE_USE.md`.
-
-## 5. Your identity in reports
-
-Reports include the name, handle, and contact you configured. Choose `credit_preference = "anonymous"` to omit your name. Remember that email headers and platform accounts can still identify you.
-
-## 6. Retention and deletion
-
-```bash
-bugraiser data purge --older-than 180d      # remove old findings and evidence
-bugraiser data purge --finding F-001        # remove one finding
-bugraiser data purge --all                  # remove everything
-```
-
-Default retention is until you delete it. The audit log is kept separately; purge it explicitly if your policy allows.
-
-## 7. Third-party data in this project
-
-The project repository must never contain real vulnerabilities in unpatched software, real credentials, or real personal data. Test fixtures use synthetic data only.
+Future scanners and adapters will need to document their network requests, data retention, evidence redaction, and disclosure controls before those features are released. The project must use synthetic test data and must never commit real credentials or personal data.

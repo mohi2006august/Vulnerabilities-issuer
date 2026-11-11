@@ -11,15 +11,18 @@ Dates are targets, not promises. Start from the safest, highest-value pieces.
 - [ ] Set up a private security contact and mailing list
 
 ## Milestone 1: MVP, open-source repos (weeks 3–8)
-- [ ] CLI skeleton and config loader
-- [ ] Findings store (SQLite) and JSON/SARIF schema
+- [x] CLI skeleton for finding add/list/review and local API server
+- [ ] TOML config loader
+- [x] SQLite findings store
+- [ ] JSON/SARIF schema and import/export
 - [ ] `deps` scanner (OSV-Scanner / Trivy wrapper)
 - [ ] `sast` scanner (Semgrep wrapper, SARIF import)
 - [ ] Deduplicator against OSV and GitHub advisories and issues
 - [ ] Report builder with templates A and B
-- [ ] Review gate (terminal UI)
+- [x] One-time finding review decisions through CLI/API
+- [ ] Interactive review TUI
 - [ ] GitHub adapter: public issues + Private Vulnerability Reporting handoff
-- [ ] Audit log
+- [x] SQLite audit records for finding creation and review decisions
 - [ ] Test fixtures (intentionally vulnerable sample apps)
 
 ## Milestone 2: Websites (weeks 9–14)

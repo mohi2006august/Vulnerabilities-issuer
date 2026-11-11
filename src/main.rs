@@ -6,7 +6,7 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_FIELD_CHARS: usize = 2_000;
+const API_PAGE_SIZE: u32 = 100;
 
 #[derive(Clone)]
 struct AppState(Arc<Mutex<Connection>>);
@@ -36,6 +37,12 @@ struct NewFinding {
 #[derive(Deserialize)]
 struct ReviewDecision {
     decision: String,
+}
+
+#[derive(Deserialize, Default)]
+struct FindingsQuery {
+    limit: Option<u32>,
+    offset: Option<u32>,
 }
 
 #[derive(Parser)]
@@ -71,7 +78,12 @@ enum FindingCommand {
         #[arg(long)]
         severity: Option<String>,
     },
-    List,
+    List {
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..=1000))]
+        limit: u32,
+        #[arg(long, default_value_t = 0)]
+        offset: u32,
+    },
     Review {
         id: String,
         #[arg(value_enum)]
@@ -110,6 +122,7 @@ struct Finding {
     created_at: i64,
 }
 
+#[derive(Debug)]
 struct ApiError(StatusCode, &'static str);
 
 impl IntoResponse for ApiError {
@@ -119,8 +132,13 @@ impl IntoResponse for ApiError {
 }
 
 impl AppState {
-    fn open(path: &str) -> rusqlite::Result<Self> {
+    fn open(path: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let connection = Connection::open(path)?;
+        #[cfg(unix)]
+        if path != ":memory:" {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
         connection.execute_batch(
             "PRAGMA foreign_keys = ON;
              CREATE TABLE IF NOT EXISTS findings (
@@ -194,13 +212,13 @@ impl AppState {
         Ok(finding)
     }
 
-    fn list_findings(&self) -> Result<Vec<Finding>, ApiError> {
+    fn list_findings(&self, limit: u32, offset: u32) -> Result<Vec<Finding>, ApiError> {
         let connection = self.connection()?;
         let mut statement = connection
-            .prepare("SELECT id, title, target, scanner, component, severity, status, created_at FROM findings ORDER BY created_at DESC")
+            .prepare("SELECT id, title, target, scanner, component, severity, status, created_at FROM findings ORDER BY created_at DESC, id LIMIT ?1 OFFSET ?2")
             .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage unavailable"))?;
         statement
-            .query_map([], read_finding)
+            .query_map(params![limit, offset], read_finding)
             .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage unavailable"))?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage unavailable"))
@@ -272,15 +290,19 @@ fn redact(value: &str) -> String {
     let patterns = PATTERNS.get_or_init(|| {
         [
             Regex::new(r"(?i)(bearer\s+)[A-Za-z0-9._~+/-]+=*").unwrap(),
-            Regex::new(r#"(?i)(api[_-]?key|access[_-]?token|secret|password)\s*[:=]\s*[\"']?[^,\s\"';&]+\"?"#).unwrap(),
-            Regex::new(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})\b").unwrap(),
+            Regex::new(r#"(?i)((?:api[_-]?key|access[_-]?token|client[_-]?secret|credential|jwt|private[_-]?key|secret|password|token)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^,\s;&]+)"#).unwrap(),
+            Regex::new(r"(?i)\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{20,}|AIza[A-Za-z0-9_-]{30,}|sk-(?:proj-)?[A-Za-z0-9_-]{32,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16})\b").unwrap(),
         ]
     });
     let redacted = patterns[0].replace_all(value, "$1[REDACTED]");
-    let redacted = patterns[1].replace_all(&redacted, "$1=[REDACTED]");
+    let redacted = patterns[1].replace_all(&redacted, "$1[REDACTED]");
     patterns[2]
         .replace_all(&redacted, "[REDACTED]")
         .into_owned()
+}
+
+fn terminal_text(value: &str) -> String {
+    value.chars().flat_map(char::escape_default).collect()
 }
 
 fn read_finding(row: &rusqlite::Row<'_>) -> rusqlite::Result<Finding> {
@@ -300,8 +322,18 @@ async fn health() -> Json<serde_json::Value> {
     Json(json!({ "status": "ok" }))
 }
 
-async fn list_findings(State(state): State<AppState>) -> Result<Json<Vec<Finding>>, ApiError> {
-    Ok(Json(state.list_findings()?))
+async fn list_findings(
+    State(state): State<AppState>,
+    Query(query): Query<FindingsQuery>,
+) -> Result<Json<Vec<Finding>>, ApiError> {
+    let limit = query.limit.unwrap_or(50);
+    if !(1..=API_PAGE_SIZE).contains(&limit) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "limit must be between 1 and 100",
+        ));
+    }
+    Ok(Json(state.list_findings(limit, query.offset.unwrap_or(0))?))
 }
 
 async fn create_finding(
@@ -347,12 +379,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .map_err(|error| std::io::Error::other(error.1))?;
                 println!(
                     "Created {} ({}) — {}",
-                    finding.id, finding.status, finding.title
+                    terminal_text(&finding.id),
+                    terminal_text(&finding.status),
+                    terminal_text(&finding.title)
                 );
             }
-            FindingCommand::List => {
+            FindingCommand::List { limit, offset } => {
                 let findings = state
-                    .list_findings()
+                    .list_findings(limit, offset)
                     .map_err(|error| std::io::Error::other(error.1))?;
                 if findings.is_empty() {
                     println!("No findings yet.");
@@ -361,11 +395,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     for finding in findings {
                         println!(
                             "{} | {} | {} | {} | {}",
-                            finding.id,
-                            finding.status,
-                            finding.severity.as_deref().unwrap_or("-"),
-                            finding.title,
-                            finding.target
+                            terminal_text(&finding.id),
+                            terminal_text(&finding.status),
+                            terminal_text(finding.severity.as_deref().unwrap_or("-")),
+                            terminal_text(&finding.title),
+                            terminal_text(&finding.target)
                         );
                     }
                 }
@@ -374,7 +408,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let finding = state
                     .decide_finding(&id, decision.as_str())
                     .map_err(|error| std::io::Error::other(error.1))?;
-                println!("{} marked {}.", finding.id, finding.status);
+                println!(
+                    "{} marked {}.",
+                    terminal_text(&finding.id),
+                    terminal_text(&finding.status)
+                );
             }
         },
     }
@@ -397,4 +435,121 @@ async fn serve(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
     println!("BugRaiser API listening on http://{address}");
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_common_credentials_including_quoted_values() {
+        let input = "Bearer abc.def api_key='two words' ghp_abcdefghijklmnopqrstuvwxyz012345 glpat-abcdefghijklmnopqrstuvwxyz012345 AKIA1234567890ABCDEF";
+        let output = redact(input);
+
+        for secret in [
+            "abc.def",
+            "two words",
+            "ghp_abcdefghijklmnopqrstuvwxyz012345",
+            "glpat-abcdefghijklmnopqrstuvwxyz012345",
+            "AKIA1234567890ABCDEF",
+        ] {
+            assert!(!output.contains(secret));
+        }
+        assert_eq!(output.matches("[REDACTED]").count(), 5);
+    }
+
+    #[test]
+    fn escapes_control_characters_before_terminal_output() {
+        assert_eq!(terminal_text("first\n\u{1b}[31m"), "first\\n\\u{1b}[31m");
+    }
+
+    #[test]
+    fn findings_are_reviewed_once_and_audited() {
+        let state = AppState::open(":memory:").unwrap();
+        let finding = state
+            .add_finding(NewFinding {
+                title: "Example issue".to_owned(),
+                target: "local/project".to_owned(),
+                scanner: "manual".to_owned(),
+                component: None,
+                severity: Some("high".to_owned()),
+            })
+            .unwrap();
+
+        assert_eq!(finding.status, "needs-review");
+        assert_eq!(state.list_findings(50, 0).unwrap().len(), 1);
+        assert_eq!(
+            state
+                .decide_finding(&finding.id, "approved")
+                .unwrap()
+                .status,
+            "approved"
+        );
+        assert!(matches!(
+            state.decide_finding(&finding.id, "rejected"),
+            Err(ApiError(StatusCode::CONFLICT, _))
+        ));
+
+        let connection = state.connection().unwrap();
+        let audit_entries: i64 = connection
+            .query_row("SELECT COUNT(*) FROM audit_log", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(audit_entries, 2);
+    }
+
+    #[test]
+    fn rejects_empty_and_oversized_finding_fields() {
+        let state = AppState::open(":memory:").unwrap();
+        for title in [String::new(), "x".repeat(MAX_FIELD_CHARS + 1)] {
+            assert!(matches!(
+                state.add_finding(NewFinding {
+                    title,
+                    target: "local/project".to_owned(),
+                    scanner: "manual".to_owned(),
+                    component: None,
+                    severity: None,
+                }),
+                Err(ApiError(StatusCode::BAD_REQUEST, _))
+            ));
+        }
+    }
+
+    #[test]
+    fn finding_pages_are_bounded_and_do_not_overlap() {
+        let state = AppState::open(":memory:").unwrap();
+        for number in 0..3 {
+            state
+                .add_finding(NewFinding {
+                    title: format!("Finding {number}"),
+                    target: "local/project".to_owned(),
+                    scanner: "manual".to_owned(),
+                    component: None,
+                    severity: None,
+                })
+                .unwrap();
+        }
+
+        let first_page = state.list_findings(2, 0).unwrap();
+        let second_page = state.list_findings(2, 2).unwrap();
+        assert_eq!(first_page.len(), 2);
+        assert_eq!(second_page.len(), 1);
+        assert!(
+            first_page
+                .iter()
+                .all(|first| second_page.iter().all(|second| first.id != second.id))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn database_file_permissions_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = std::env::temp_dir().join(format!("bugraiser-{}.db", Uuid::new_v4()));
+        let state = AppState::open(path.to_str().unwrap()).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        drop(state);
+        std::fs::remove_file(path).unwrap();
+    }
 }

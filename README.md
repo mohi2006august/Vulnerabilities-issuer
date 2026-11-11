@@ -32,11 +32,11 @@ Finding a bug is easy. Reporting it well is hard: you need to check for duplicat
 cargo run -- --help
 cargo run -- findings add --title "Example issue" --target ./project --scanner manual --severity high
 cargo run -- findings list
-cargo run -- findings review <finding-id> approved
+cargo run -- findings review YOUR_FINDING_ID approved
 cargo run -- serve
 ```
 
-The CLI and local API share `bugraiser.db` by default. Set `BUGRAISER_DATABASE` to use another SQLite file. Scanning and report submission are not implemented yet.
+Replace `YOUR_FINDING_ID` with the ID printed by `findings add`. The CLI and local API share `bugraiser.db` by default. Set `BUGRAISER_DATABASE` to use another SQLite file. Scanning and report submission are not implemented yet.
 
 ## Documentation
 

@@ -9,11 +9,13 @@ All routes are under `/api/v1`:
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/health` | Liveness check |
-| `GET` | `/findings` | List findings |
+| `GET` | `/findings?limit=50&offset=0` | List findings, up to 100 per page |
 | `POST` | `/findings` | Store a finding in `needs-review` |
 | `POST` | `/findings/{id}/decision` | Review once: `approved`, `rejected`, `duplicate`, or `false-positive` |
 
-Create a finding with JSON fields `title`, `target`, `scanner`, and optional `component` and `severity`. Request bodies are limited to 64 KiB and each text field to 2,000 characters. Common bearer tokens, cloud access keys, GitHub tokens, and values assigned to fields named `api_key`, `access_token`, `secret`, or `password` are redacted before storage. Review decisions are recorded with the creation event in the local SQLite audit log. Approval only changes the finding status; no report is sent.
+Create a finding with JSON fields `title`, `target`, `scanner`, and optional `component` and `severity`. Request bodies are limited to 64 KiB and each text field to 2,000 characters. Common bearer tokens, GitHub, GitLab, Slack, Google, Stripe, and AWS token formats, and values assigned to fields named `api_key`, `access_token`, `client_secret`, `secret`, `password`, or `token` are redacted before storage. Pattern-based redaction can miss novel formats, so do not send confidential evidence. Review decisions are recorded with the creation event in the local SQLite audit log. Approval only changes the finding status; no report is sent.
+
+The CLI's `findings list` command supports `--limit` (1–1,000) and `--offset` for paging. On Unix, the SQLite database file is restricted to the current user (`0600`); on Windows it inherits the directory's access-control rules.
 
 Example:
 
