@@ -22,7 +22,7 @@ We want BugRaiser to be a welcoming, harassment-free community for everyone, reg
 
 ## Enforcement
 
-Maintainers may edit or remove comments, commits, and issues; warn, temporarily restrict, or permanently ban participants. Reports go to `conduct@your-domain.example` and are handled confidentially.
+Maintainers may edit or remove comments, commits, and issues; warn, temporarily restrict, or permanently ban participants. Contact the project maintainer through the repository owner profile at <https://github.com/mohi2006august> to request a private channel for a conduct report. Do not post sensitive personal information in a public issue.
 
 Enforcement steps: (1) private warning → (2) temporary restriction → (3) permanent ban. Severe violations may skip steps.
 

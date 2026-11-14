@@ -16,8 +16,8 @@ Thanks for helping! This project handles sensitive material, so a few extra rule
 You need a recent stable Rust toolchain (the exact version is pinned in `rust-toolchain.toml`).
 
 ```bash
-git clone https://github.com/<org>/bugraiser
-cd bugraiser
+git clone https://github.com/mohi2006august/Vulnerabilities-issuer.git
+cd Vulnerabilities-issuer
 cargo build --workspace
 cargo test --workspace
 ```

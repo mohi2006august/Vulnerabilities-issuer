@@ -14,10 +14,11 @@ BugRaiser handles vulnerability data and credentials, so we take its own securit
 
 **Please do not open a public issue.**
 
-Use one of these private channels:
-
-1. GitHub: *Security* tab → *Report a vulnerability* (preferred)
-2. Email: `security@your-domain.example` (PGP key: `<fingerprint / link>`)
+Use GitHub's private vulnerability reporting feature at
+<https://github.com/mohi2006august/Vulnerabilities-issuer/security/advisories/new>.
+If GitHub reports that private reporting is unavailable, contact the project maintainer
+through <https://github.com/mohi2006august> and request a private channel. Do not disclose
+the issue in a public issue or discussion.
 
 Include a description, affected version, reproduction steps, and your impact assessment.
 

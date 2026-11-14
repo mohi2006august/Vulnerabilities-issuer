@@ -33,10 +33,12 @@ cargo run -- --help
 cargo run -- findings add --title "Example issue" --target ./project --scanner manual --severity high
 cargo run -- findings list
 cargo run -- findings review YOUR_FINDING_ID approved
+cargo run -- authorization check authorization.toml https://example.com
+export BUGRAISER_API_TOKEN="$(openssl rand -hex 32)"
 cargo run -- serve
 ```
 
-Replace `YOUR_FINDING_ID` with the ID printed by `findings add`. The CLI and local API share `bugraiser.db` by default. Set `BUGRAISER_DATABASE` to use another SQLite file. Scanning and report submission are not implemented yet.
+Replace `YOUR_FINDING_ID` with the ID printed by `findings add`. The CLI and local API share `bugraiser.db` by default. Set `BUGRAISER_DATABASE` or `storage.path` in `bugraiser.toml` to use another SQLite file. The authorization checker validates dates and host scope, but network scanners are not implemented. JSON and SARIF findings can be imported and exported, and local report drafts can be generated; imports always return to `needs-review` and drafts are never sent. See [docs/IMPORT_EXPORT.md](docs/IMPORT_EXPORT.md). Target scanning and report submission are not implemented yet.
 
 ## Documentation
 
@@ -50,7 +52,10 @@ Replace `YOUR_FINDING_ID` with the ID printed by `findings add`. The CLI and loc
 | [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) | Risks and mitigations |
 | [docs/PRIVACY.md](docs/PRIVACY.md) | What data is stored and sent |
 | [docs/REPORT_TEMPLATE.md](docs/REPORT_TEMPLATE.md) | Vulnerability and bug report templates |
-| [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Config file and CLI reference |
+| [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Supported TOML settings and CLI reference |
+| [docs/IMPORT_EXPORT.md](docs/IMPORT_EXPORT.md) | JSON and SARIF findings interchange |
+| [templates/](templates/) | Built-in private security and public bug report drafts |
+| [docs/IMPORT_EXPORT.md](docs/IMPORT_EXPORT.md) | JSON and SARIF findings interchange |
 | [docs/FAQ.md](docs/FAQ.md) | Common questions |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to contribute |
 | [AGENTS.md](AGENTS.md) | Minimal-code rules for contributors and AI assistants |
@@ -82,4 +87,4 @@ at your option. Unless you state otherwise, contributions you submit are dual-li
 
 ## Status
 
-Pre-alpha, written in Rust. The terminal findings commands and local API are early backend slices; scanners, authentication, and report submission are not implemented. See [ROADMAP.md](ROADMAP.md).
+Pre-alpha, written in Rust. The terminal findings commands and authenticated loopback API are early backend slices; target scanning, evidence storage, multi-user authorization, and report submission are not implemented. See [ROADMAP.md](ROADMAP.md).

@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/mohi2006august/Vulnerabilities-issuer/blob/main/docs/finding.schema.json",
+  "title": "BugRaiser findings interchange",
+  "type": "array",
+  "maxItems": 5000,
+  "items": {
+    "type": "object",
+    "required": ["title", "target", "scanner"],
+    "properties": {
+      "id": { "type": "string" },
+      "title": { "type": "string", "minLength": 1, "maxLength": 2000 },
+      "target": { "type": "string", "minLength": 1, "maxLength": 2000 },
+      "scanner": { "type": "string", "minLength": 1, "maxLength": 2000 },
+      "component": { "type": ["string", "null"], "maxLength": 2000 },
+      "severity": { "type": ["string", "null"], "maxLength": 2000 },
+      "status": { "type": "string" },
+      "created_at": { "type": "integer" }
+    },
+    "additionalProperties": false
+  }
+}

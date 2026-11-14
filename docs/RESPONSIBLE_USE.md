@@ -12,10 +12,11 @@
 | Websites and web apps | **Written authorization from the owner**, or a published scope (bug bounty, `security.txt` policy, VDP) that covers your activity |
 | Anyone else's systems | Do not scan |
 
-BugRaiser requires an **authorization file** for any network-facing scan:
+BugRaiser requires an **authorization file** before any network-facing scan. The current prototype does not run network scans yet; the checker validates an authorization file and requested target, and future network scanners must call the same gate before sending requests:
 
 ```toml
 # authorization.toml
+version = 1
 target = "example.com"
 authorized_by = "Jane Doe, CTO"
 contact = "security@example.com"
@@ -28,7 +29,7 @@ include = ["example.com", "*.example.com"]
 exclude = ["payments.example.com"]
 ```
 
-The tool refuses to run network scans without it. Do not circumvent this check.
+Check a file and target with `cargo run -- authorization check authorization.toml https://example.com`. The check rejects expired files, malformed scopes, and targets outside the include/exclude rules. Do not circumvent it.
 
 ## 2. Allowed activity
 
@@ -57,7 +58,7 @@ If you encounter personal data, credentials, or secrets:
 
 ## 5. Rate limits and politeness
 
-Default cap: **5 requests per second per host**, with `User-Agent: BugRaiser/<version> (+https://your-project-url)`. Honor `robots.txt` for crawling unless the owner authorized otherwise.
+Default cap: **5 requests per second per host**, with `User-Agent: BugRaiser/<version> (+https://github.com/mohi2006august/Vulnerabilities-issuer)`. Honor `robots.txt` for crawling unless the owner authorized otherwise.
 
 ## 6. Legal notice
 
@@ -65,4 +66,4 @@ Laws on unauthorized computer access differ by country (CFAA in the US, Computer
 
 ## 7. Misuse
 
-Maintainers may remove contributions, ban accounts, and publicly state that a user violated this policy. Reports of misuse go to `conduct@your-domain.example`.
+Maintainers may remove contributions, ban accounts, and publicly state that a user violated this policy. Contact the project maintainer through the repository owner profile at <https://github.com/mohi2006august> to request a private channel for a conduct report. Do not post sensitive personal information in a public issue.

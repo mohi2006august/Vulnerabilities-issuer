@@ -10,7 +10,7 @@ Stored finding fields are title, target, scanner, component, severity, status, a
 
 Common bearer tokens, selected provider-token formats, and values assigned to fields named `api_key`, `access_token`, `client_secret`, `secret`, `password`, or `token` are redacted before a finding is stored. Pattern-based redaction cannot recognize every secret format. Avoid placing credentials, personal data, or confidential evidence in finding fields.
 
-The current CLI makes no external network requests. `bugraiser serve` listens on `127.0.0.1` and accepts local HTTP requests. Scanning, external vulnerability lookups, telemetry, and report submission are not implemented.
+The current CLI makes no external network requests. `bugraiser serve` listens on `127.0.0.1` and requires a bearer token from `BUGRAISER_API_TOKEN` for every route. The token remains in process memory and is not stored in SQLite or logged. Scanning, external vulnerability lookups, telemetry, and report submission are not implemented.
 
 ## Deletion
 

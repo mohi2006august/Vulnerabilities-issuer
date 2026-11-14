@@ -2,9 +2,9 @@
 
 The first backend slice stores findings in SQLite and exposes a loopback-only HTTP API. It does not scan targets or submit reports.
 
-Run it with `cargo run -- serve`. It listens on `127.0.0.1:3000` by default. Set `BUGRAISER_PORT` to change the port and `BUGRAISER_DATABASE` to choose the SQLite file path. The terminal commands use the same database.
+Set `BUGRAISER_API_TOKEN` to a random string of 32–4096 visible ASCII characters before starting the API. Requests without the matching bearer token receive `401 Unauthorized`; the token is held in process memory and is never written to the database or logs. Generate a token with `openssl rand -hex 32`, then run `cargo run -- serve`. The server listens on `127.0.0.1:3000` by default. Set `BUGRAISER_PORT` to change the port and `BUGRAISER_DATABASE` to choose the SQLite file path. The terminal commands use the same database.
 
-All routes are under `/api/v1`:
+All routes are under `/api/v1` and require `Authorization: Bearer <token>`:
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -21,6 +21,7 @@ Example:
 
 ```sh
 curl -X POST http://127.0.0.1:3000/api/v1/findings \
+  -H "authorization: Bearer $BUGRAISER_API_TOKEN" \
   -H 'content-type: application/json' \
   -d '{"title":"Example issue","target":"local/project","scanner":"manual"}'
 ```
