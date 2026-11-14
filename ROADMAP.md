@@ -5,7 +5,7 @@ Dates are targets, not promises. Start from the safest, highest-value pieces.
 ## Milestone 0: Foundations (weeks 1–2)
 - [x] Language: Rust. License: MIT OR Apache-2.0
 - [ ] Choose the final project name and register it on crates.io
-- [x] Cargo workspace, `rust-toolchain.toml`, `deny.toml`, CI (fmt, clippy, test, cargo-deny, cargo-audit), pre-commit (configured; CI has not yet run)
+- [x] Cargo workspace, `rust-toolchain.toml`, `deny.toml`, CI (fmt, clippy, test, cargo-deny, cargo-audit), pre-commit (CI passed on GitHub)
 - [x] Issue and PR templates, CODEOWNERS, governance docs (drafted)
 - [ ] Publish `README`, `RESPONSIBLE_USE`, `DISCLOSURE_POLICY`, `SECURITY`, `CODE_OF_CONDUCT`
 - [ ] Set up a private security contact and mailing list
@@ -66,4 +66,4 @@ Dates are targets, not promises. Start from the safest, highest-value pieces.
 
 - [x] API authentication for the loopback server (single bearer token)
 - [ ] Multi-user authorization and role/scope checks.
-- [ ] Evidence storage with size limits, secret redaction, access controls, and retention/purge behavior.
+- [ ] Evidence storage with size limits, secret redaction, access controls, and retention/purge behavior (bounded text attachments, redaction, export, and manual purge are implemented; encryption, access controls beyond local filesystem permissions, and scheduled retention remain).

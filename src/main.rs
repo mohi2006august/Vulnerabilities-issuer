@@ -29,6 +29,8 @@ const MAX_IMPORT_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_FIELD_CHARS: usize = 2_000;
 const MAX_IMPORTED_FINDINGS: usize = 5_000;
 const MAX_EXPORT_FINDINGS: usize = 50_000;
+const MAX_EVIDENCE_BYTES: usize = 256 * 1024;
+const MAX_EVIDENCE_PER_FINDING: usize = 2 * 1024 * 1024;
 const API_PAGE_SIZE: u32 = 100;
 
 #[derive(Clone)]
@@ -177,6 +179,18 @@ enum FindingCommand {
         #[arg(long, value_name = "OWNER/REPOSITORY")]
         repository: String,
     },
+    Evidence {
+        #[command(subcommand)]
+        command: EvidenceCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum EvidenceCommand {
+    Add { finding_id: String, path: PathBuf },
+    List { finding_id: String },
+    Export { evidence_id: String, path: PathBuf },
+    Purge { finding_id: String },
 }
 
 #[derive(Clone, ValueEnum)]
@@ -252,6 +266,13 @@ impl AppState {
                  action TEXT NOT NULL,
                  created_at INTEGER NOT NULL,
                  FOREIGN KEY(finding_id) REFERENCES findings(id)
+             );
+             CREATE TABLE IF NOT EXISTS evidence (
+                 id TEXT PRIMARY KEY,
+                 finding_id TEXT NOT NULL,
+                 contents TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 FOREIGN KEY(finding_id) REFERENCES findings(id) ON DELETE CASCADE
              );",
         )?;
         Ok(Self {
@@ -425,6 +446,82 @@ impl AppState {
             .commit()
             .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage unavailable"))?;
         Ok(finding)
+    }
+
+    fn add_evidence(&self, finding_id: &str, contents: &str) -> Result<String, ApiError> {
+        if contents.is_empty() || contents.len() > MAX_EVIDENCE_BYTES {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "evidence must be non-empty and at most 256 KiB",
+            ));
+        }
+        let contents = redact(contents);
+        let mut connection = self.connection()?;
+        let transaction = connection
+            .transaction()
+            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage unavailable"))?;
+        let existing: Option<i64> = transaction
+            .query_row(
+                "SELECT COALESCE(SUM(length(contents)), 0) FROM evidence WHERE finding_id = ?1",
+                [finding_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage unavailable"))?;
+        let existing = existing.unwrap_or(0) as usize;
+        if existing.saturating_add(contents.len()) > MAX_EVIDENCE_PER_FINDING {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "evidence limit is 2 MiB per finding",
+            ));
+        }
+        let exists: bool = transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM findings WHERE id = ?1)",
+                [finding_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage unavailable"))?;
+        if !exists {
+            return Err(ApiError(StatusCode::NOT_FOUND, "finding not found"));
+        }
+        let id = Uuid::new_v4().to_string();
+        transaction.execute("INSERT INTO evidence (id, finding_id, contents, created_at) VALUES (?1, ?2, ?3, ?4)", params![id, finding_id, contents, now_unix()]).map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage unavailable"))?;
+        transaction
+            .commit()
+            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage unavailable"))?;
+        Ok(id)
+    }
+
+    fn list_evidence(&self, finding_id: &str) -> Result<Vec<(String, i64, i64)>, ApiError> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare("SELECT id, length(contents), created_at FROM evidence WHERE finding_id = ?1 ORDER BY created_at, id").map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage unavailable"))?;
+        statement
+            .query_map([finding_id], |row| {
+                Ok((row.get(0)?, row.get::<_, i64>(1)?, row.get(2)?))
+            })
+            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage unavailable"))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage unavailable"))
+    }
+
+    fn purge_evidence(&self, finding_id: &str) -> Result<usize, ApiError> {
+        let connection = self.connection()?;
+        connection
+            .execute("DELETE FROM evidence WHERE finding_id = ?1", [finding_id])
+            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage unavailable"))
+    }
+
+    fn export_evidence(&self, evidence_id: &str) -> Result<String, ApiError> {
+        self.connection()?
+            .query_row(
+                "SELECT contents FROM evidence WHERE id = ?1",
+                [evidence_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage unavailable"))?
+            .ok_or(ApiError(StatusCode::NOT_FOUND, "evidence not found"))
     }
 }
 
@@ -1004,6 +1101,58 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "Open this GitHub private reporting form and attach your reviewed draft:\n{url}\nNothing has been sent."
                 );
             }
+            FindingCommand::Evidence { command } => match command {
+                EvidenceCommand::Add { finding_id, path } => {
+                    state
+                        .get_finding(&finding_id)
+                        .map_err(|error| std::io::Error::other(error.1))?;
+                    let contents = read_limited_file(
+                        &path,
+                        MAX_EVIDENCE_BYTES as u64,
+                        "evidence file exceeds 256 KiB",
+                    )?;
+                    let id = state
+                        .add_evidence(&finding_id, &contents)
+                        .map_err(|error| std::io::Error::other(error.1))?;
+                    println!(
+                        "Stored redacted evidence {} for finding {}.",
+                        id, finding_id
+                    );
+                }
+                EvidenceCommand::List { finding_id } => {
+                    state
+                        .get_finding(&finding_id)
+                        .map_err(|error| std::io::Error::other(error.1))?;
+                    for (id, bytes, created_at) in state
+                        .list_evidence(&finding_id)
+                        .map_err(|error| std::io::Error::other(error.1))?
+                    {
+                        println!("{id} | {bytes} bytes | {created_at}");
+                    }
+                }
+                EvidenceCommand::Export { evidence_id, path } => {
+                    let contents = state
+                        .export_evidence(&evidence_id)
+                        .map_err(|error| std::io::Error::other(error.1))?;
+                    write_new_file(&path, contents.as_bytes())?;
+                    println!(
+                        "Exported redacted evidence to {}.",
+                        terminal_text(&path.display().to_string())
+                    );
+                }
+                EvidenceCommand::Purge { finding_id } => {
+                    state
+                        .get_finding(&finding_id)
+                        .map_err(|error| std::io::Error::other(error.1))?;
+                    let count = state
+                        .purge_evidence(&finding_id)
+                        .map_err(|error| std::io::Error::other(error.1))?;
+                    println!(
+                        "Purged {count} evidence records for finding {}.",
+                        finding_id
+                    );
+                }
+            },
         },
     }
     Ok(())
@@ -1234,6 +1383,35 @@ mod tests {
                 Err(ApiError(StatusCode::BAD_REQUEST, _))
             ));
         }
+    }
+
+    #[test]
+    fn evidence_is_bounded_redacted_exportable_and_purgeable() {
+        let state = AppState::open(":memory:").unwrap();
+        let finding = state
+            .add_finding(NewFinding {
+                title: "Evidence case".to_owned(),
+                target: "local/project".to_owned(),
+                scanner: "manual".to_owned(),
+                component: None,
+                severity: None,
+            })
+            .unwrap();
+        let id = state
+            .add_evidence(&finding.id, "api_key=example-secret")
+            .unwrap();
+        let saved = state.export_evidence(&id).unwrap();
+        assert!(!saved.contains("example-secret"));
+        assert_eq!(state.list_evidence(&finding.id).unwrap().len(), 1);
+        assert!(matches!(
+            state.add_evidence(&finding.id, &"x".repeat(MAX_EVIDENCE_BYTES + 1)),
+            Err(ApiError(StatusCode::BAD_REQUEST, _))
+        ));
+        assert_eq!(state.purge_evidence(&finding.id).unwrap(), 1);
+        assert!(matches!(
+            state.export_evidence(&id),
+            Err(ApiError(StatusCode::NOT_FOUND, _))
+        ));
     }
 
     #[test]

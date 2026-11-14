@@ -87,4 +87,4 @@ at your option. Unless you state otherwise, contributions you submit are dual-li
 
 ## Status
 
-Pre-alpha, written in Rust. The terminal findings commands and authenticated loopback API are early backend slices; target scanning, evidence storage, multi-user authorization, and report submission are not implemented. See [ROADMAP.md](ROADMAP.md).
+Pre-alpha, written in Rust. The terminal findings commands and authenticated loopback API are early backend slices. Evidence can be stored as bounded, redacted text attachments and manually purged. Target scanning, multi-user authorization, automated retention, and report submission are not implemented. See [ROADMAP.md](ROADMAP.md).

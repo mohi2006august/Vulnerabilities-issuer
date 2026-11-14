@@ -6,7 +6,7 @@ This document describes the current early implementation. Planned scanners and r
 
 The CLI and local API store findings and audit events in SQLite. The default file is `bugraiser.db` in the current directory; set `BUGRAISER_DATABASE` to choose another path. On Unix, the database file is set to mode `0600`. On Windows, it inherits the access-control rules of its directory. Keep the database in a directory accessible only to its intended users.
 
-Stored finding fields are title, target, scanner, component, severity, status, and creation time. The audit table records finding creation and review decisions. The current version does not store evidence files, configuration, identity details, or scan authorization documents.
+Stored finding fields are title, target, scanner, component, severity, status, and creation time. The audit table records finding creation and review decisions. The CLI can store UTF-8 text evidence attachments up to 256 KiB each and 2 MiB total per finding in SQLite. Attachments are redacted on ingestion, can be exported, and can be manually purged. They are not encrypted separately from the database, have no automatic retention schedule, and have no per-user access controls. Configuration, identity details, and scan authorization documents are not stored.
 
 Common bearer tokens, selected provider-token formats, and values assigned to fields named `api_key`, `access_token`, `client_secret`, `secret`, `password`, or `token` are redacted before a finding is stored. Pattern-based redaction cannot recognize every secret format. Avoid placing credentials, personal data, or confidential evidence in finding fields.
 
