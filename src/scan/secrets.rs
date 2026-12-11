@@ -7,8 +7,8 @@ use std::{path::Path, sync::OnceLock};
 use regex::Regex;
 
 use crate::{
-    NewFinding,
     error::{Error, invalid},
+    store::NewFinding,
 };
 
 const MAX_SECRET_FINDINGS: usize = 1_000;

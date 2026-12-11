@@ -1,4 +1,4 @@
-use crate::ApiError;
+use crate::store::ApiError;
 
 /// Crate-level error for scanners, intelligence lookups, and disclosure adapters.
 #[derive(Debug, thiserror::Error)]

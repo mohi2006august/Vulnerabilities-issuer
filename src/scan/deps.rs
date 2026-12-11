@@ -13,9 +13,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    NewFinding,
     error::{Error, invalid},
     http, intel,
+    store::NewFinding,
 };
 
 const OSV_API: &str = "https://api.osv.dev/v1";

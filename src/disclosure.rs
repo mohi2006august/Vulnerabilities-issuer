@@ -13,9 +13,9 @@ use serde_json::{Value, json};
 use ureq::Agent;
 
 use crate::{
-    Finding,
     error::{Error, invalid},
     http, intel,
+    store::Finding,
 };
 
 const GITHUB_API: &str = "https://api.github.com";
@@ -341,8 +341,8 @@ pub(crate) fn discover(
         });
     }
     if let Some(site) = site {
-        let host =
-            crate::target_host(site).ok_or_else(|| invalid("--site must be a host or URL"))?;
+        let host = crate::authz::target_host(site)
+            .ok_or_else(|| invalid("--site must be a host or URL"))?;
         match security_txt(&agent, &format!("https://{host}"))? {
             Some((url, parsed)) if parsed.expired(Utc::now()) => notes.push(format!(
                 "{url} is expired or has no valid Expires field; confirm its contacts before use."

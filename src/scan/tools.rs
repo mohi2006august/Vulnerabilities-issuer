@@ -18,9 +18,10 @@ use clap::ValueEnum;
 use serde_json::Value;
 
 use crate::{
-    NewFinding,
     error::{Error, invalid},
-    intel, read_limited_file, sarif_inputs,
+    intel, read_limited_file,
+    report::sarif_inputs,
+    store::NewFinding,
 };
 
 const SCAN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
