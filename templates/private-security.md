@@ -20,6 +20,13 @@ Hello {{recipient}},
 
 {{severity}}
 
+- CVSS: {{cvss}}
+- References: {{references}}
+
+## Scanner details
+
+{{details}}
+
 ## Technical details and reproduction
 
 [Add verified root cause and minimal, non-destructive reproduction steps.]

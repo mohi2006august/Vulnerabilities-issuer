@@ -22,6 +22,8 @@ While reviewing {{target}} within its authorized scope, I noticed the following:
 
 ## Details
 
+{{details}}
+
 [Add verified observations and timestamps. Include only redacted request/response excerpts.]
 
 ## Recommendation

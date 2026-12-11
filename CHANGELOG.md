@@ -21,6 +21,22 @@ All notable changes are documented here. The format follows
 - A loopback-only intentionally vulnerable Python fixture for future scanner work.
 - Local private-security and public-bug report drafts with explicit review placeholders; no submission support.
 - Approved-finding handoff to a GitHub private advisory form without embedding report data or submitting it.
+- Bounded, redacted text evidence with export, purge, and `evidence expire --older-than-days` retention; deleted content is overwritten (`secure_delete`).
+- `scan repo`: OSV.dev lookups for Cargo.lock, package-lock.json, requirements.txt, poetry.lock, Pipfile.lock, go.mod, Gemfile.lock, and composer.lock (aliases merged, withdrawn advisories skipped); a built-in secret scanner; and optional Semgrep, Trivy, and gitleaks wrappers that run with a cleared environment, a timeout, and BugRaiser-owned configuration. Compromised Trivy releases 0.69.4–0.69.6 are refused.
+- `scan site`: passive header, cookie, CORS, HTTPS-redirect, security.txt, and exposed-file checks gated by the authorization file on every request, rate limited, and honouring robots.txt.
+- `scan host`: installed pip, global npm, and cargo packages checked against OSV.
+- `intel lookup` (OSV record, CVSS score, EPSS, CISA KEV) and `intel duplicates`.
+- `disclosure route`, `disclosure duplicates`, `disclosure raise` (GitHub private reports, public issues for non-security bugs, unsent email drafts; dry run unless `--confirm`), and `disclosure status` deadlines.
+- `findings show`, `findings verify`, and `findings mark` for disclosure progress; `GET /api/v1/findings/{id}`; `--version`.
+- Dependencies: `ureq` with `rustls`/`aws-lc-rs` and the OS trust store (HTTP client), `aws-lc-rs` (SHA-256), `cvss` (CVSS 3.x/4.0 scoring), and `thiserror` (crate error type).
+
+### Changed
+- Findings gain kind, details, references, CVSS vector and score, confidence, and a fingerprint; existing databases are migrated in place. Findings whose fingerprint is already stored are skipped on scan and import (manual and API additions return 409).
+- Audit entries are SHA-256 hash-chained (`audit verify`) and now also record verification, drafts, routing, evidence changes, and submissions.
+- Redaction now runs before length validation and also covers quoted JSON keys, passwords in URLs, `AWS_SECRET_ACCESS_KEY`-style names, ASIA keys, npm tokens, Slack webhooks, JWTs, and PEM private keys.
+- SARIF import falls back to rule-level severity, skips suppressed and non-failing results, accepts `null` results, and restores every field from BugRaiser's own export.
+- The evidence quota counts bytes; the database waits for concurrent writers instead of failing; exports and drafts are created with owner-only permissions on Unix.
+- Errors print as plain messages.
 
 ## Release process
 

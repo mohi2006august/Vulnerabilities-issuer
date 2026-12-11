@@ -27,9 +27,9 @@ JSON input is an array with these fields:
 ]
 ```
 
-The schema is available at [`finding.schema.json`](finding.schema.json). Exported `id`, `status`, and `created_at` fields are accepted for round trips but ignored on import; IDs and statuses are regenerated, and every imported finding goes through review again.
+Optional fields are `kind`, `details`, `references`, `cvss_vector`, `confidence`, and `fingerprint` (see [API.md](API.md) for limits). The schema is available at [`finding.schema.json`](finding.schema.json). Exported `id`, `status`, `created_at`, and `cvss_score` fields are accepted for round trips but ignored on import; IDs and statuses are regenerated, and every imported finding goes through review again. Findings whose fingerprint is already stored are skipped, so re-importing an export does not create duplicates.
 
-SARIF import reads each result's message, level, rule ID, tool name, and first physical location. Results without a file location use `unknown` as the target. The exported SARIF uses BugRaiser scanner names as rule IDs and includes BugRaiser status and finding ID in result properties.
+SARIF import reads each result's message, level (falling back to the rule's `defaultConfiguration.level`, then `warning`, as Semgrep and gitleaks put levels on rules), rule ID, tool name, and first physical location. Suppressed results and results whose `kind` is not `fail` are skipped, and a `null` results list counts as empty. Rule IDs that look like advisory IDs (`CVE-…`, `GHSA-…`) become references. Results without a file location use `unknown` as the target. The exported SARIF uses BugRaiser scanner names as rule IDs, stores every finding field in result properties, and puts the fingerprint in `partialFingerprints`; importing BugRaiser's own SARIF restores the original scanner, severity, component, and other fields.
 
 Imports are limited to 8 MiB and 5,000 findings per file. Each imported text field must be non-empty where required and no longer than 2,000 characters. A malformed or invalid import is rejected before any of its findings are saved. Exports include at most 50,000 findings and fail if the selected output path already exists.
 

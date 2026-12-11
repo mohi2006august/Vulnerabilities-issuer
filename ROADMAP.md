@@ -15,27 +15,27 @@ Dates are targets, not promises. Start from the safest, highest-value pieces.
 - [x] TOML config loader (database path and local API port)
 - [x] SQLite findings store
 - [x] JSON/SARIF schema and import/export (basic finding fields; SARIF 2.1.0)
-- [ ] `deps` scanner (OSV-Scanner / Trivy wrapper)
-- [ ] `sast` scanner (Semgrep wrapper; SARIF import is implemented)
-- [ ] Deduplicator against OSV and GitHub advisories and issues
+- [x] `deps` scanner (direct OSV.dev queries for 8 lockfile formats; optional Trivy wrapper)
+- [x] `sast` scanner (Semgrep wrapper over the SARIF importer)
+- [x] Deduplicator: fingerprints, OSV alias merging, local duplicate suggestions, and repository advisory/issue search
 - [x] Report builder with templates A and B (local drafts only; no sending)
 - [x] One-time finding review decisions through CLI/API
 - [ ] Interactive review TUI
-- [ ] GitHub adapter: public issues + Private Vulnerability Reporting handoff (approved-finding private form handoff exists; public issue adapter pending)
+- [x] GitHub adapter: Private Vulnerability Reporting submission and public issues for non-security bugs, behind approval and `--confirm`
 - [x] SQLite audit records for finding creation and review decisions
 - [x] Test fixtures (one local-only intentionally vulnerable sample app)
 
 ## Milestone 2: Websites (weeks 9–14)
-- [ ] Authorization file format and scan gate (versioned scope/date checker exists; scanner integration is pending)
-- [ ] Rate limiter and robots.txt handling
-- [ ] `web-passive` scanner: headers, TLS, cookies, CORS, exposed files
-- [ ] `security.txt` and VDP / bug bounty discovery
-- [ ] Email adapter and website report template (C draft is implemented; email sending is not)
+- [x] Authorization file format and scan gate (checked before every website request and redirect)
+- [x] Rate limiter and robots.txt handling (one request per second; RFC 9309 rules for probes)
+- [x] `web-passive` scanner: headers, cookies, CORS, HTTPS redirect, exposed `.git`/`.env` (TLS protocol checks pending)
+- [x] `security.txt` and VDP / bug bounty discovery (security.txt, SECURITY.md, PVR status, platform links)
+- [x] Email adapter (unsent `.eml` drafts the user sends; no SMTP) and website report template
 
 ## Milestone 3: Installed software (weeks 15–18)
-- [ ] `scan host --local`: package manager inventory (dpkg, rpm, brew, winget, pip, npm)
+- [ ] `scan host`: package manager inventory (pip, global npm, and cargo done; dpkg, rpm, brew, winget pending)
 - [ ] SBOM import/export (CycloneDX, SPDX)
-- [ ] Vendor contact discovery and routing
+- [ ] Vendor contact discovery and routing (repository and website routing done; package-registry and CNA contacts pending)
 
 ## Milestone 4: Ecosystem (weeks 19–26)
 - [ ] Plugin SDK and registry
@@ -45,7 +45,7 @@ Dates are targets, not promises. Start from the safest, highest-value pieces.
 - [ ] GitHub Action and Docker image
 - [ ] Fuzz targets (cargo-fuzz) for every parser of untrusted input
 - [ ] Optional `web-active` scanner with strict opt-in
-- [ ] Follow-up tracker and deadline reminders
+- [x] Follow-up tracker and deadline reminders (`disclosure status`)
 - [ ] Public advisory generator
 
 ## Milestone 5: Hardening and 1.0
@@ -66,4 +66,11 @@ Dates are targets, not promises. Start from the safest, highest-value pieces.
 
 - [x] API authentication for the loopback server (single bearer token)
 - [ ] Multi-user authorization and role/scope checks.
-- [ ] Evidence storage with size limits, secret redaction, access controls, and retention/purge behavior (bounded text attachments, redaction, export, and manual purge are implemented; encryption, access controls beyond local filesystem permissions, and scheduled retention remain).
+- [ ] Evidence storage with size limits, secret redaction, access controls, and retention/purge behavior (bounded text attachments, redaction, export, purge, age-based expiry, and secure deletion are implemented; encryption and access controls beyond local filesystem permissions remain).
+- [x] Schema migrations (`PRAGMA user_version`) and the extended finding model (kind, details, references, CVSS, confidence, fingerprint)
+- [x] Disclosure lifecycle statuses: submitted, acknowledged, fixed, disclosed
+- [x] Tamper-evident (hash-chained) audit log with `audit verify`
+- [x] CVSS 3.x/4.0 scoring, OSV advisory lookup with EPSS and CISA KEV context
+- [x] Confidence scores, `--min-confidence` filtering, and re-verification of OSV, secret, and website findings
+- [ ] Split `src/main.rs` storage, API, and CLI code into modules (scanners, intelligence, and disclosure already live in their own modules)
+- [ ] Windows CI job (the HTTP stack is verified locally on Windows but CI runs Ubuntu only)

@@ -15,7 +15,14 @@
       "component": { "type": ["string", "null"], "maxLength": 2000 },
       "severity": { "type": ["string", "null"], "maxLength": 2000 },
       "status": { "type": "string" },
-      "created_at": { "type": "integer" }
+      "created_at": { "type": "integer" },
+      "kind": { "enum": ["vulnerability", "hardening", "bug", null] },
+      "details": { "type": ["string", "null"], "maxLength": 16000 },
+      "references": { "type": "array", "maxItems": 50, "items": { "type": "string", "minLength": 1, "maxLength": 2000 } },
+      "cvss_vector": { "type": ["string", "null"], "pattern": "^CVSS:(3\\.[01]|4\\.0)/" },
+      "cvss_score": { "type": ["number", "null"] },
+      "confidence": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+      "fingerprint": { "type": ["string", "null"], "minLength": 1, "maxLength": 256 }
     },
     "additionalProperties": false
   }

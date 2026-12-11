@@ -1,20 +1,31 @@
 # Privacy and Data Handling
 
-This document describes the current early implementation. Planned scanners and reporting adapters are not implemented and do not yet send data.
+This document describes the current early implementation, including what each network feature sends.
 
 ## Local data
 
 The CLI and local API store findings and audit events in SQLite. The default file is `bugraiser.db` in the current directory; set `BUGRAISER_DATABASE` to choose another path. On Unix, the database file is set to mode `0600`. On Windows, it inherits the access-control rules of its directory. Keep the database in a directory accessible only to its intended users.
 
-Stored finding fields are title, target, scanner, component, severity, status, and creation time. The audit table records finding creation and review decisions. The CLI can store UTF-8 text evidence attachments up to 256 KiB each and 2 MiB total per finding in SQLite. Attachments are redacted on ingestion, can be exported, and can be manually purged. They are not encrypted separately from the database, have no automatic retention schedule, and have no per-user access controls. Configuration, identity details, and scan authorization documents are not stored.
+Stored finding fields are title, target, scanner, component, severity, status, creation time, kind, details, references, CVSS vector and score, confidence, and a fingerprint. The audit table records creation (with the scan's authorization file path for website scans), review decisions, verification, report drafts, routing and duplicate checks, evidence changes, and disclosure progress. Secret scanners record the rule, file, and line of a match, never the value. The CLI can store UTF-8 text evidence attachments up to 256 KiB each and 2 MiB total per finding in SQLite. Attachments are redacted on ingestion, can be exported, and can be manually purged. They are not encrypted separately from the database, have no automatic retention schedule, and have no per-user access controls. Configuration, identity details, and scan authorization documents are not stored.
 
 Common bearer tokens, selected provider-token formats, and values assigned to fields named `api_key`, `access_token`, `client_secret`, `secret`, `password`, or `token` are redacted before a finding is stored. Pattern-based redaction cannot recognize every secret format. Avoid placing credentials, personal data, or confidential evidence in finding fields.
 
-The current CLI makes no external network requests. `bugraiser serve` listens on `127.0.0.1` and requires a bearer token from `BUGRAISER_API_TOKEN` for every route. The token remains in process memory and is not stored in SQLite or logged. Scanning, external vulnerability lookups, telemetry, and report submission are not implemented.
+`bugraiser serve` listens on `127.0.0.1` and requires a bearer token from `BUGRAISER_API_TOKEN` for every route. The token remains in process memory and is not stored in SQLite or logged. BugRaiser has no telemetry. Network requests happen only for these commands:
+
+| Command | Sends | To |
+|---|---|---|
+| `scan repo` (without `--offline`), `scan host`, `findings verify` on dependency findings | Package names, versions, and ecosystems | api.osv.dev |
+| `scan site`, `findings verify` on website findings | Ordinary GET requests | The authorized site only |
+| `intel lookup` | The advisory ID and its CVE aliases | api.osv.dev, api.first.org, cisa.gov |
+| `disclosure route` | Repository name and site host | GitHub, raw.githubusercontent.com, the site's security.txt |
+| `disclosure duplicates` | Repository name, the finding's advisory IDs, and up to six title words | GitHub search and advisories APIs |
+| `disclosure raise --confirm` (GitHub channels) | The reviewed report text and the finding title and severity | GitHub |
+
+External tools you run with `--tool` may make their own requests (for example, Semgrep registry rules and the Trivy vulnerability database).
 
 ## Deletion
 
-Stop the API and delete the SQLite database file to remove findings and audit events. There is no retention or purge command yet. Back up the database first if you need to preserve findings.
+`findings evidence purge <finding-id>` deletes a finding's evidence, and `findings evidence expire --older-than-days N` deletes old evidence; run it from a scheduler for automatic retention. Deleted content is overwritten in the database file (`secure_delete`). Stop the API and delete the SQLite database file to remove findings and audit events. Back up the database first if you need to preserve findings.
 
 ## Planned behavior
 

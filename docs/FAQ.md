@@ -37,16 +37,16 @@ These docs reduce risk but are not legal advice. Laws differ by country. Get per
 ## Usage
 
 **Why was my finding marked duplicate?**
-The deduplicator found a matching CVE, advisory, or open issue. Check the linked references. If you think it is different, edit the finding and explain why.
+A reviewer marked it with `findings review <id> duplicate`, usually after `intel duplicates` or `disclosure duplicates` showed a matching advisory, CVE, or issue. Repeated scan results are skipped automatically by fingerprint and never stored twice.
 
 **The router couldn't find a private channel. What now?**
 Look for a maintainer contact manually. If none exists, file a minimal public issue asking for a private contact, with no technical details.
 
 **Can I run it in CI?**
-Yes, for your own repositories (`scan repo .` with `--dry-run` for reporting). Do not run network scans of third-party sites from CI.
+Yes, for your own repositories (`scan repo .`). `disclosure raise` without `--confirm` is a dry run. Do not run network scans of third-party sites from CI.
 
 **Does it work offline?**
-Partly. Use `--offline` with a local vulnerability database. Submission is disabled.
+Partly. `scan repo --offline` skips OSV lookups and still runs the secret scanner and any local tools (Semgrep with a local rules path, Trivy with a prepared cache). Lookups and submission need the network.
 
 **It missed a bug I know exists.**
 Scanners have limits. Open an issue with a safe reproduction (a fixture, not a live target) so we can improve coverage.

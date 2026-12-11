@@ -26,3 +26,12 @@ uuid = { version = "1", features = ["v4"] }
 toml = "1.1.6"
 constant_time_eq = "0.4.2"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+# HTTP client for OSV, GitHub, and passive web checks; OS trust store via the
+# platform verifier, so no bundled root-certificate crate is needed.
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+# Already built for rustls; also supplies SHA-256 for fingerprints and the audit chain.
+aws-lc-rs = "1.19"
+# CVSS 3.x and 4.0 base scoring (port of the FIRST reference calculator).
+cvss = { version = "3.0", default-features = false, features = ["std", "v3", "v4"] }
+thiserror = "2.0"
