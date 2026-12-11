@@ -145,7 +145,7 @@ impl Client<'_> {
 }
 
 /// Resolves a redirect `Location` against the URL that returned it.
-fn resolve(base: &str, location: &str) -> Result<String, Error> {
+pub(crate) fn resolve(base: &str, location: &str) -> Result<String, Error> {
     let uri: Uri = base.parse().map_err(|_| invalid("invalid URL"))?;
     let scheme = uri.scheme_str().unwrap_or("https");
     let authority = uri.authority().map_or("", |authority| authority.as_str());
@@ -257,7 +257,7 @@ fn der_element(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
 
 /// Reads `notAfter` from a DER X.509 certificate: Certificate → TBSCertificate →
 /// [optional version], serial, signature algorithm, issuer, validity.
-fn not_after(certificate: &[u8]) -> Option<DateTime<Utc>> {
+pub(crate) fn not_after(certificate: &[u8]) -> Option<DateTime<Utc>> {
     let (_, certificate, _) = der_element(certificate)?;
     let (_, tbs, _) = der_element(certificate)?;
     let (tag, _, after_version) = der_element(tbs)?;

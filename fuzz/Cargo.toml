@@ -1,0 +1,58 @@
+[package]
+name = "bugraiser-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+bugraiser = { path = "..", features = ["fuzzing"] }
+
+# A separate workspace keeps libFuzzer out of the main build and dependency checks.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "packages"
+path = "fuzz_targets/packages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tool_reports"
+path = "fuzz_targets/tool_reports.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sbom"
+path = "fuzz_targets/sbom.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "web"
+path = "fuzz_targets/web.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "text_handling"
+path = "fuzz_targets/text_handling.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "imports"
+path = "fuzz_targets/imports.rs"
+test = false
+doc = false
+bench = false

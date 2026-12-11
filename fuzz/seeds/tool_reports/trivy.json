@@ -1,0 +1,1 @@
+{"Results":[{"Target":"package-lock.json","Vulnerabilities":[{"VulnerabilityID":"CVE-2021-23337","PkgName":"lodash","InstalledVersion":"4.17.15","Severity":"HIGH","CVSS":{"nvd":{"V3Vector":"CVSS:3.1/AV:N/AC:L/PR:H/UI:N/S:U/C:H/I:H/A:H"}}}],"Secrets":[{"RuleID":"aws","StartLine":3}],"Misconfigurations":[{"AVDID":"AVD-1","Status":"FAIL"}]}]}
