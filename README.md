@@ -30,6 +30,45 @@ Finding a bug is easy. Reporting it well is hard: you need to check for duplicat
 
 Planned: interactive review TUI, plugin SDK, release binaries, and a Docker image. See [ROADMAP.md](ROADMAP.md).
 
+## Install
+
+Download an archive for your platform from [GitHub Releases](https://github.com/mohi2006august/Vulnerabilities-issuer/releases): Linux (x86-64, ARM64), macOS (Apple silicon, Intel), and Windows (x86-64). Each release lists SHA-256 checksums in `SHA256SUMS`, and every archive carries a signed build-provenance attestation:
+
+```sh
+sha256sum -c SHA256SUMS --ignore-missing
+gh attestation verify bugraiser-x86_64-unknown-linux-gnu.tar.gz --repo mohi2006august/Vulnerabilities-issuer
+```
+
+Or run the container image (Linux x86-64), which stores findings in a `/data` volume and runs as an unprivileged user:
+
+```sh
+docker run --rm -v "$PWD:/work:ro" -v bugraiser-data:/data ghcr.io/mohi2006august/bugraiser scan repo /work --offline
+```
+
+To build from source, see [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md).
+
+## GitHub Action
+
+Scan a repository in CI and upload the results to code scanning. Every finding still needs human review; the action never reports anything to third parties.
+
+```yaml
+permissions:
+  contents: read
+  security-events: write
+steps:
+  - uses: actions/checkout@v4
+  - id: bugraiser
+    uses: mohi2006august/Vulnerabilities-issuer@v0.1.0
+    with:
+      offline: "false"          # "true" keeps package names on the runner
+      fail-on-findings: "false"
+  - uses: github/codeql-action/upload-sarif@v3
+    with:
+      sarif_file: ${{ steps.bugraiser.outputs.sarif-file }}
+```
+
+Inputs: `path`, `version` (a release tag or `latest`), `offline`, `min-confidence`, `sarif-file`, `fail-on-findings`. Outputs: `sarif-file` and `findings` (the count). The action downloads the release for the runner's platform and checks its SHA-256 checksum before running it.
+
 ## Terminal quick start
 
 ```bash

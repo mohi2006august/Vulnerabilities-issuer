@@ -1,0 +1,106 @@
+name: BugRaiser scan
+description: Scan a repository's dependencies and committed secrets with BugRaiser and write a SARIF report for code scanning.
+author: BugRaiser contributors
+branding:
+  icon: shield
+  color: orange
+
+inputs:
+  path:
+    description: Directory to scan.
+    default: "."
+  version:
+    description: BugRaiser release to download, such as v0.1.0, or latest.
+    default: latest
+  offline:
+    description: Skip OSV lookups so no package names leave the runner (secret scanning still runs).
+    default: "false"
+  min-confidence:
+    description: Drop findings below this confidence, from 0 to 1.
+    default: "0"
+  sarif-file:
+    description: Where to write the SARIF report. An existing file is replaced.
+    default: bugraiser.sarif
+  fail-on-findings:
+    description: Fail the step when the scan reports any finding.
+    default: "false"
+
+outputs:
+  sarif-file:
+    description: Path of the SARIF report.
+    value: ${{ steps.scan.outputs.sarif-file }}
+  findings:
+    description: Number of findings in the report.
+    value: ${{ steps.scan.outputs.findings }}
+
+runs:
+  using: composite
+  steps:
+    # Inputs reach the scripts only through environment variables, never by
+    # interpolation into the script text.
+    - name: Install BugRaiser
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        REPOSITORY: ${{ github.action_repository || github.repository }}
+      run: |
+        set -euo pipefail
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          Linux-X64) target=x86_64-unknown-linux-gnu; archive=tar.gz ;;
+          Linux-ARM64) target=aarch64-unknown-linux-gnu; archive=tar.gz ;;
+          macOS-ARM64) target=aarch64-apple-darwin; archive=tar.gz ;;
+          macOS-X64) target=x86_64-apple-darwin; archive=tar.gz ;;
+          Windows-X64) target=x86_64-pc-windows-msvc; archive=zip ;;
+          *) echo "::error::No BugRaiser release build for $RUNNER_OS $RUNNER_ARCH"; exit 1 ;;
+        esac
+        if [ "$VERSION" = latest ]; then
+          base="https://github.com/$REPOSITORY/releases/latest/download"
+        elif [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          base="https://github.com/$REPOSITORY/releases/download/$VERSION"
+        else
+          echo "::error::version must be latest or vX.Y.Z"
+          exit 1
+        fi
+        directory="$RUNNER_TEMP/bugraiser-install"
+        mkdir -p "$directory"
+        cd "$directory"
+        asset="bugraiser-$target.$archive"
+        curl -fsSL --retry 3 -o "$asset" "$base/$asset"
+        curl -fsSL --retry 3 -o SHA256SUMS "$base/SHA256SUMS"
+        # Accept text ("hash  file") and binary ("hash *file") checksum lines.
+        awk -v file="$asset" '$2 == file || $2 == "*" file' SHA256SUMS > expected
+        if [ ! -s expected ]; then
+          echo "::error::SHA256SUMS has no entry for $asset"
+          exit 1
+        fi
+        if command -v sha256sum > /dev/null; then sha256sum -c expected; else shasum -a 256 -c expected; fi
+        if [ "$archive" = zip ]; then unzip -q -o "$asset"; else tar -xzf "$asset"; fi
+        echo "$directory/bugraiser-$target" >> "$GITHUB_PATH"
+
+    - name: Scan
+      id: scan
+      shell: bash
+      env:
+        SCAN_PATH: ${{ inputs.path }}
+        OFFLINE: ${{ inputs.offline }}
+        MIN_CONFIDENCE: ${{ inputs.min-confidence }}
+        SARIF_FILE: ${{ inputs.sarif-file }}
+        FAIL_ON_FINDINGS: ${{ inputs.fail-on-findings }}
+      run: |
+        set -euo pipefail
+        export BUGRAISER_DATABASE="$RUNNER_TEMP/bugraiser-action.db"
+        rm -f "$BUGRAISER_DATABASE"
+        arguments=(scan repo "$SCAN_PATH" --min-confidence "$MIN_CONFIDENCE")
+        if [ "$OFFLINE" = true ]; then arguments+=(--offline); fi
+        bugraiser "${arguments[@]}"
+        rm -f "$SARIF_FILE"
+        bugraiser findings export-sarif "$SARIF_FILE"
+        # grep exits 1 when there are no findings; that is not an error.
+        findings=$( (grep -o '"ruleId"' "$SARIF_FILE" || true) | wc -l | tr -d ' ')
+        echo "sarif-file=$SARIF_FILE" >> "$GITHUB_OUTPUT"
+        echo "findings=$findings" >> "$GITHUB_OUTPUT"
+        echo "BugRaiser reported $findings findings. Every finding needs human review before anything is reported." >> "$GITHUB_STEP_SUMMARY"
+        if [ "$FAIL_ON_FINDINGS" = true ] && [ "$findings" -gt 0 ]; then
+          echo "::error::BugRaiser reported $findings findings"
+          exit 1
+        fi

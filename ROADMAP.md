@@ -41,8 +41,8 @@ Dates are targets, not promises. Start from the safest, highest-value pieces.
 - [ ] Plugin SDK and registry (external plugin protocol and runner done; Rust SDK crate, OS sandboxing, network proxy, and registry pending)
 - [x] GitLab, Codeberg, Bugzilla, Jira adapters
 - [ ] HackerOne / Bugcrowd integration (draft only)
-- [ ] Release automation (cargo-dist): signed binaries, checksums, crates.io publish
-- [ ] GitHub Action and Docker image
+- [ ] Release automation: binaries with checksums and signed provenance done; crates.io publish is still manual
+- [x] GitHub Action and Docker image
 - [x] Fuzz targets (cargo-fuzz) for every parser of untrusted input, a stable-Rust smoke test, and a CI fuzz job
 - [x] Optional `web-active` reflection probe with strict opt-in
 - [x] Follow-up tracker and deadline reminders (`disclosure status`)
