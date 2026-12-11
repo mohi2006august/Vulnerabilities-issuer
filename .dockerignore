@@ -1,0 +1,9 @@
+.git
+target
+fuzz/target
+fuzz/corpus
+fuzz/artifacts
+research_notes
+reports
+*.db
+*.db.stop

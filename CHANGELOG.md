@@ -45,6 +45,7 @@ All notable changes are documented here. The format follows
 - The evidence quota counts bytes; the database waits for concurrent writers instead of failing; exports and drafts are created with owner-only permissions on Unix.
 - Errors print as plain messages.
 - Integration tests: the API router is exercised in-process (tokens, roles, 401/403/404/409/413/429, audit attribution) and the CLI binary end to end without network access (review, import/export, offline scans, init and scope gating, the raise gates, stop, SBOM export).
+- Release packaging: a tag-triggered workflow builds Linux (x86-64, ARM64), macOS (Apple silicon, Intel), and Windows archives with SHA-256 checksums and signed build-provenance attestations, and publishes a distroless, non-root container image to GHCR. A `Dockerfile` builds the image locally, and `action.yml` provides a GitHub Action that downloads a checksum-verified release, scans a repository, and writes SARIF.
 - `scan plugin`: runs external plugins over the stdin/stdout JSON protocol in docs/PLUGIN_GUIDE.md with a cleared environment, private working directory, timeout, and output limits; network and authorization-requiring plugins are refused for now.
 - API routes for review workflows: disclosure progress, Markdown report drafts, evidence (reviewers only), disclosure status, duplicate suggestions, audit verification with anchors, and JSON/SARIF import with an 8 MiB limit.
 - Fuzzing: cargo-fuzz targets for lockfiles and package lists, tool reports, SBOMs, website responses, text handling, and imports (`fuzz/`), a stable-Rust smoke test that replays seeds and mutations (`tests/fuzz_smoke.rs`), and a CI fuzz job. The crate is now a library plus a thin `bugraiser` binary, so fuzz targets can call the parsers; entry points exist only with the `fuzzing` feature.
@@ -53,7 +54,8 @@ All notable changes are documented here. The format follows
 ## Release process
 
 1. Move *Unreleased* entries under a new version heading with the date.
-2. Bump versions in the workspace `Cargo.toml` and run `cargo update -w`.
-3. Tag `vX.Y.Z` (signed) and push; CI builds release binaries and publishes to crates.io.
-4. Publish GitHub release notes copied from this file.
-5. Security fixes: release the fix first, then publish the advisory (see `docs/DISCLOSURE_POLICY.md`).
+2. Bump the version in `Cargo.toml` and run `cargo update -w`.
+3. Tag `vX.Y.Z` (signed) and push. The Release workflow checks that the tag matches `Cargo.toml`, builds archives for Linux, macOS, and Windows, publishes them to a GitHub release with `SHA256SUMS` and build-provenance attestations, and pushes `ghcr.io/<owner>/bugraiser:X.Y.Z`.
+4. Replace the generated release notes with this file's section for the version.
+5. Publish to crates.io manually with `cargo publish` (not automated yet).
+6. Security fixes: release the fix first, then publish the advisory (see `docs/DISCLOSURE_POLICY.md`).
