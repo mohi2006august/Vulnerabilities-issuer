@@ -1,3 +1,16 @@
+# Check only the platforms BugRaiser is built for. Crates used solely on other
+# targets are never shipped; for example, rustls-platform-verifier needs
+# webpki-root-certs (CDLA-Permissive-2.0) only on wasm32.
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+]
+
 [advisories]
 version = 2
 yanked = "deny"

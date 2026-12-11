@@ -37,6 +37,7 @@ All notable changes are documented here. The format follows
 - API users with viewer/reviewer roles, per-user rate limits, and actor attribution in audit entries; evidence encryption (`BUGRAISER_EVIDENCE_KEY`, AES-256-GCM); `audit head` and `audit verify --expected`.
 
 ### Changed
+- Dates use `jiff` instead of `chrono`, which is unmaintained (RUSTSEC-2026-0543); `serde_json` is updated to 1.0.157 (RUSTSEC-2026-0649, -0650, -0659) and yanked `serde` and `pin-project-lite` versions are replaced. `cargo deny` now checks only the platforms BugRaiser ships for, so wasm32-only dependencies are not evaluated.
 - Findings gain kind, details, references, CVSS vector and score, confidence, and a fingerprint; existing databases are migrated in place. Findings whose fingerprint is already stored are skipped on scan and import (manual and API additions return 409).
 - Audit entries are SHA-256 hash-chained (`audit verify`) and now also record verification, drafts, routing, evidence changes, and submissions.
 - Redaction now runs before length validation and also covers quoted JSON keys, passwords in URLs, `AWS_SECRET_ACCESS_KEY`-style names, ASIA keys, npm tokens, Slack webhooks, JWTs, and PEM private keys.

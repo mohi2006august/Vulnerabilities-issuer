@@ -2,7 +2,6 @@
 
 use std::{env, path::PathBuf, sync::Arc};
 
-use chrono::Utc;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::{
@@ -456,7 +455,7 @@ pub(crate) async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .collect::<std::collections::BTreeSet<_>>()
                 .into_iter()
                 .collect::<Vec<_>>();
-            let document = scan::sbom::cyclonedx(&packages, &Utc::now().to_rfc3339());
+            let document = scan::sbom::cyclonedx(&packages, &jiff::Timestamp::now().to_string());
             write_new_file(&output, &serde_json::to_vec_pretty(&document)?)?;
             println!(
                 "Wrote a CycloneDX SBOM with {} components to {}.",
@@ -468,7 +467,7 @@ pub(crate) async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Command::Authorization { command } => match command {
             AuthorizationCommand::Check { path, target } => {
                 let authorization = load_authorization(&path)?;
-                authorize_target(&authorization, &target, Utc::now().date_naive())
+                authorize_target(&authorization, &target, crate::today())
                     .map_err(std::io::Error::other)?;
                 println!(
                     "Target {} is within the current authorization scope.",
@@ -897,8 +896,7 @@ pub(crate) fn run_scan(
                 .into());
             }
             let authorization_file = load_authorization(&authorization)?;
-            let findings =
-                scan::web::scan(&authorization_file, &url, Utc::now().date_naive(), active)?;
+            let findings = scan::web::scan(&authorization_file, &url, crate::today(), active)?;
             let note = format!("authorization {}", authorization.display());
             store_scan(state, findings, min_confidence, &note)?;
         }
@@ -967,7 +965,7 @@ pub(crate) fn verify_finding(
             scan::web::scan(
                 &load_authorization(path)?,
                 &finding.target,
-                Utc::now().date_naive(),
+                crate::today(),
                 active,
             )?
         }
@@ -1160,7 +1158,8 @@ pub(crate) fn run_disclosure(
                         "disclosed" => "Publicly disclosed",
                         _ => return None,
                     };
-                    let date = chrono::DateTime::from_timestamp(entry.created_at, 0)?.date_naive();
+                    let date =
+                        crate::utc_date(jiff::Timestamp::from_second(entry.created_at).ok()?);
                     Some(format!("- {date}: {event}"))
                 })
                 .collect::<Vec<_>>()
@@ -1181,8 +1180,8 @@ pub(crate) fn run_disclosure(
             }
             let now = now_unix();
             let date = |timestamp: i64| {
-                chrono::DateTime::from_timestamp(timestamp, 0)
-                    .map_or_else(|| "?".to_owned(), |time| time.date_naive().to_string())
+                jiff::Timestamp::from_second(timestamp)
+                    .map_or_else(|_| "?".to_owned(), |time| crate::utc_date(time).to_string())
             };
             for (finding, submitted_at) in submissions {
                 let (follow_up, deadline) = disclosure::deadlines(submitted_at, &finding.status);
