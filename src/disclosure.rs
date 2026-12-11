@@ -4,10 +4,10 @@
 //! and GitHub metadata. Submission sends one reviewed report for one approved
 //! finding per command; callers gate it behind an explicit `--confirm`.
 
-use std::collections::BTreeSet;
+use std::{borrow::Cow, collections::BTreeSet};
 
-use chrono::{DateTime, Utc};
 use clap::ValueEnum;
+use jiff::Timestamp;
 use regex::Regex;
 use serde_json::{Value, json};
 use ureq::Agent;
@@ -124,12 +124,32 @@ impl SecurityTxt {
 
     /// Missing or unparseable Expires values count as expired: RFC 9116 makes the
     /// field mandatory, and stale contacts should not receive reports.
-    pub(crate) fn expired(&self, now: DateTime<Utc>) -> bool {
+    pub(crate) fn expired(&self, now: Timestamp) -> bool {
         self.expires
             .as_deref()
-            .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+            .and_then(|value| without_extra_fraction(value).parse::<Timestamp>().ok())
             .is_none_or(|expires| expires < now)
     }
+}
+
+/// RFC 3339 allows any number of fractional-second digits; jiff parses at most
+/// nine (nanoseconds), so digits beyond that are dropped before parsing.
+fn without_extra_fraction(value: &str) -> Cow<'_, str> {
+    let Some(dot) = value.find('.') else {
+        return Cow::Borrowed(value);
+    };
+    let digits = value[dot + 1..]
+        .bytes()
+        .take_while(u8::is_ascii_digit)
+        .count();
+    if digits <= 9 {
+        return Cow::Borrowed(value);
+    }
+    Cow::Owned(format!(
+        "{}{}",
+        &value[..dot + 10],
+        &value[dot + 1 + digits..]
+    ))
 }
 
 /// A reporting channel found during discovery, in policy order.
@@ -344,7 +364,7 @@ pub(crate) fn discover(
         let host = crate::authz::target_host(site)
             .ok_or_else(|| invalid("--site must be a host or URL"))?;
         match security_txt(&agent, &format!("https://{host}"))? {
-            Some((url, parsed)) if parsed.expired(Utc::now()) => notes.push(format!(
+            Some((url, parsed)) if parsed.expired(Timestamp::now()) => notes.push(format!(
                 "{url} is expired or has no valid Expires field; confirm its contacts before use."
             )),
             Some((url, parsed)) => {
@@ -914,14 +934,19 @@ mod tests {
             ["mailto:security@example.com", "https://example.com/report"]
         );
         assert_eq!(parsed.policies, ["https://example.com/policy"]);
-        let now = DateTime::parse_from_rfc3339("2026-12-11T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let now: Timestamp = "2026-12-11T00:00:00Z".parse().unwrap();
         assert!(!parsed.expired(now));
         assert!(
             SecurityTxt::parse("Contact: mailto:a@b.c\nExpires: 2020-01-01T00:00:00Z").expired(now)
         );
         assert!(SecurityTxt::parse("Contact: mailto:a@b.c").expired(now));
+        // RFC 3339 allows more fractional digits than jiff parses.
+        let precise = |expires: &str| {
+            SecurityTxt::parse(&format!("Contact: mailto:a@b.c\nExpires: {expires}")).expired(now)
+        };
+        assert!(!precise("2030-01-01T00:00:00.1234567890Z"));
+        assert!(precise("2020-01-01T00:00:00.1234567890123+05:00"));
+        assert!(precise("2030-01-01T00:00:00.Z"));
     }
 
     #[test]

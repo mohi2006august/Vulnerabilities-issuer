@@ -74,8 +74,18 @@ fn write_new_file(path: &std::path::Path, contents: &[u8]) -> Result<(), std::io
 }
 
 fn date_time(timestamp: i64) -> String {
-    chrono::DateTime::from_timestamp(timestamp, 0)
-        .map_or_else(|| timestamp.to_string(), |time| time.to_rfc3339())
+    jiff::Timestamp::from_second(timestamp)
+        .map_or_else(|_| timestamp.to_string(), |time| time.to_string())
+}
+
+/// The calendar date of a Unix timestamp in UTC.
+fn utc_date(timestamp: jiff::Timestamp) -> jiff::civil::Date {
+    jiff::tz::Offset::UTC.to_datetime(timestamp).date()
+}
+
+/// Today's date in UTC, used for authorization windows.
+fn today() -> jiff::civil::Date {
+    utc_date(jiff::Timestamp::now())
 }
 
 /// Runs the command line and returns the process exit code. Errors are printed to
@@ -151,7 +161,7 @@ pub mod fuzzing {
         let Some(text) = text(data) else {
             return;
         };
-        let _ = crate::disclosure::SecurityTxt::parse(text).expired(chrono::Utc::now());
+        let _ = crate::disclosure::SecurityTxt::parse(text).expired(jiff::Timestamp::now());
         let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
         let _ = web::robots_allows(rest, first);
         let _ = web::resolve(first, rest);
@@ -191,7 +201,7 @@ pub mod fuzzing {
             return;
         };
         if let Ok(authorization) = toml::from_str::<crate::authz::AuthorizationFile>(text) {
-            let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 12).unwrap_or_default();
+            let today = jiff::civil::date(2026, 12, 12);
             for target in authorization
                 .scope
                 .include

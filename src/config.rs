@@ -2,7 +2,6 @@
 
 use std::{env, path::PathBuf};
 
-use chrono::Utc;
 use serde::Deserialize;
 
 use crate::{terminal_text, write_new_file};
@@ -68,7 +67,7 @@ pub(crate) fn init(
     }
     let contents = format!(
         "version = 1\n\n[safety]\n# Recorded by `bugraiser init --accept-responsible-use`.\nresponsible_use_accepted = {}\n",
-        Utc::now().date_naive()
+        crate::today()
     );
     write_new_file(&path, contents.as_bytes()).map_err(|error| {
         if error.kind() == std::io::ErrorKind::AlreadyExists {
