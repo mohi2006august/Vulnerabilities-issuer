@@ -22,10 +22,12 @@ use ureq::{
 };
 
 use crate::{
-    AuthorizationFile, NewFinding, authorize_target,
+    authz::AuthorizationFile,
+    authz::authorize_target,
     disclosure::SecurityTxt,
     error::{Error, invalid},
     http, intel,
+    store::NewFinding,
 };
 
 const REQUEST_GAP: Duration = Duration::from_secs(1);

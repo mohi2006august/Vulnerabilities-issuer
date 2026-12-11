@@ -6,10 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 
 use crate::{
-    Finding,
     error::{Error, invalid},
     http,
     scan::deps,
+    store::Finding,
 };
 
 const EPSS_API: &str = "https://api.first.org/data/v1/epss";

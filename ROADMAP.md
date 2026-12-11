@@ -72,5 +72,5 @@ Dates are targets, not promises. Start from the safest, highest-value pieces.
 - [x] Tamper-evident (hash-chained) audit log with `audit verify`
 - [x] CVSS 3.x/4.0 scoring, OSV advisory lookup with EPSS and CISA KEV context
 - [x] Confidence scores, `--min-confidence` filtering, and re-verification of OSV, secret, and website findings
-- [ ] Split `src/main.rs` storage, API, and CLI code into modules (scanners, intelligence, and disclosure already live in their own modules)
+- [x] Split `src/main.rs` into modules: `store`, `api`, `cli`, `config`, `authz`, `report`, and `redact`, alongside the scanner, intelligence, and disclosure modules
 - [ ] Windows CI job (the HTTP stack is verified locally on Windows but CI runs Ubuntu only)
