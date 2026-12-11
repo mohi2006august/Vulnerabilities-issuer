@@ -1,6 +1,6 @@
 //! Authorization files and the host scope and date checks that gate scans.
 
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use serde::Deserialize;
 
 use crate::{config::MAX_CONFIG_BYTES, read_limited_file, valid_text};
@@ -40,7 +40,7 @@ pub(crate) fn load_authorization(
 pub(crate) fn authorize_target(
     authorization: &AuthorizationFile,
     requested_target: &str,
-    today: NaiveDate,
+    today: Date,
 ) -> Result<(), &'static str> {
     if authorization.version != 1
         || !valid_text(&authorization.target)
@@ -53,9 +53,9 @@ pub(crate) fn authorize_target(
     {
         return Err("authorization file fields are invalid");
     }
-    let valid_from = NaiveDate::parse_from_str(&authorization.valid_from.to_string(), "%Y-%m-%d")
+    let valid_from = Date::strptime("%Y-%m-%d", authorization.valid_from.to_string())
         .map_err(|_| "authorization dates must use YYYY-MM-DD")?;
-    let valid_until = NaiveDate::parse_from_str(&authorization.valid_until.to_string(), "%Y-%m-%d")
+    let valid_until = Date::strptime("%Y-%m-%d", authorization.valid_until.to_string())
         .map_err(|_| "authorization dates must use YYYY-MM-DD")?;
     if valid_from > valid_until {
         return Err("authorization start date must not be after its end date");
@@ -151,7 +151,7 @@ exclude = ["payments.example.com"]
 "#,
         )
         .unwrap();
-        let today = NaiveDate::from_ymd_opt(2026, 11, 14).unwrap();
+        let today = jiff::civil::date(2026, 11, 14);
         assert!(authorize_target(&authorization, "https://api.example.com", today).is_ok());
         assert!(authorize_target(&authorization, "https://payments.example.com", today).is_err());
         assert!(authorize_target(&authorization, "https://example.org", today).is_err());
@@ -159,7 +159,7 @@ exclude = ["payments.example.com"]
             authorize_target(
                 &authorization,
                 "https://example.com",
-                NaiveDate::from_ymd_opt(2026, 11, 27).unwrap()
+                jiff::civil::date(2026, 11, 27)
             )
             .is_err()
         );

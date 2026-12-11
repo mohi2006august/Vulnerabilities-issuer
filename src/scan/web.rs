@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use jiff::{Timestamp, civil::Date, tz::Offset};
 use regex::Regex;
 use ureq::{
     Agent, Body,
@@ -84,7 +84,7 @@ impl Check {
 struct Client<'a> {
     agent: Agent,
     authorization: &'a AuthorizationFile,
-    today: NaiveDate,
+    today: Date,
     last_request: Option<Instant>,
 }
 
@@ -113,7 +113,7 @@ impl Client<'_> {
             .parse()
             .map_err(|_| invalid("invalid host"))?;
         let host = uri.host().ok_or_else(|| invalid("invalid host"))?;
-        tls_checks(host, uri.port_u16().unwrap_or(443), Utc::now())
+        tls_checks(host, uri.port_u16().unwrap_or(443), Timestamp::now())
     }
 
     /// GETs `url`, following up to five redirects that stay in the authorized scope.
@@ -168,7 +168,7 @@ pub(crate) fn resolve(base: &str, location: &str) -> Result<String, Error> {
 /// Completes one TLS handshake and reports an untrusted or soon-to-expire
 /// certificate and missing TLS 1.3. Legacy protocol versions cannot be tested:
 /// rustls never offers TLS 1.0 or 1.1.
-fn tls_checks(host: &str, port: u16, now: DateTime<Utc>) -> Result<Vec<Check>, Error> {
+fn tls_checks(host: &str, port: u16, now: Timestamp) -> Result<Vec<Check>, Error> {
     let tls_error = |error: rustls::Error| invalid(format!("TLS setup failed: {error}"));
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier = rustls_platform_verifier::Verifier::new(provider.clone()).map_err(tls_error)?;
@@ -215,7 +215,7 @@ fn tls_checks(host: &str, port: u16, now: DateTime<Utc>) -> Result<Vec<Check>, E
         .and_then(|certificates| certificates.first())
         .and_then(|leaf| not_after(leaf.as_ref()))
     {
-        let days = (expires - now).num_days();
+        let days = expires.duration_since(now).as_secs() / 86_400;
         if days < CERTIFICATE_WARNING_DAYS {
             checks.push(Check::new(
                 "tls:certificate-expiry",
@@ -257,7 +257,7 @@ fn der_element(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
 
 /// Reads `notAfter` from a DER X.509 certificate: Certificate → TBSCertificate →
 /// [optional version], serial, signature algorithm, issuer, validity.
-pub(crate) fn not_after(certificate: &[u8]) -> Option<DateTime<Utc>> {
+pub(crate) fn not_after(certificate: &[u8]) -> Option<Timestamp> {
     let (_, certificate, _) = der_element(certificate)?;
     let (_, tbs, _) = der_element(certificate)?;
     let (tag, _, after_version) = der_element(tbs)?;
@@ -275,9 +275,8 @@ pub(crate) fn not_after(certificate: &[u8]) -> Option<DateTime<Utc>> {
         0x18 => time.to_owned(),
         _ => return None,
     };
-    NaiveDateTime::parse_from_str(&time, "%Y%m%d%H%M%SZ")
-        .ok()
-        .map(|time| time.and_utc())
+    let time = jiff::civil::DateTime::strptime("%Y%m%d%H%M%SZ", &time).ok()?;
+    Offset::UTC.to_timestamp(time).ok()
 }
 
 /// Opt-in active check: puts a harmless marker containing `<`, `"`, and `'` into each
@@ -337,7 +336,7 @@ fn reflection_checks(client: &mut Client, url: &str) -> Result<Vec<Check>, Error
 pub(crate) fn scan(
     authorization: &AuthorizationFile,
     url: &str,
-    today: NaiveDate,
+    today: Date,
     active: bool,
 ) -> Result<Vec<NewFinding>, Error> {
     let uri: Uri = url
@@ -421,7 +420,7 @@ pub(crate) fn scan(
             "info",
             "Researchers have no documented private reporting channel. Publish /.well-known/security.txt (RFC 9116).",
         )),
-        Some(parsed) if parsed.expired(Utc::now()) => checks.push(Check::new(
+        Some(parsed) if parsed.expired(Timestamp::now()) => checks.push(Check::new(
             "security-txt-expired",
             "security.txt is expired or has no valid Expires field",
             "low",
@@ -850,8 +849,8 @@ mod tests {
             .map(|index| u8::from_str_radix(&der[index..index + 2], 16).unwrap())
             .collect::<Vec<_>>();
         assert_eq!(
-            not_after(&bytes).unwrap().to_rfc3339(),
-            "2030-01-02T03:04:05+00:00"
+            not_after(&bytes).unwrap().to_string(),
+            "2030-01-02T03:04:05Z"
         );
         assert!(not_after(&bytes[..40]).is_none());
         assert!(not_after(&[0x30, 0x84, 0xff, 0xff, 0xff, 0xff]).is_none());
