@@ -1,0 +1,11 @@
+version = 1
+target = "example.com"
+authorized_by = "o"
+contact = "c"
+valid_from = 2026-01-01
+valid_until = 2026-12-31
+evidence = "e"
+allow_active = true
+[scope]
+include = ["example.com", "*.example.com"]
+exclude = ["pay.example.com"]

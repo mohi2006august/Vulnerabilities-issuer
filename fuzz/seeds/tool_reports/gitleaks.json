@@ -1,0 +1,1 @@
+[{"RuleID":"github-pat","Description":"GitHub token","File":"/repo/src/config.rs","StartLine":12,"Secret":"REDACTED"}]

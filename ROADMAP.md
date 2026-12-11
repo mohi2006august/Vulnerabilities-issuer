@@ -43,7 +43,7 @@ Dates are targets, not promises. Start from the safest, highest-value pieces.
 - [ ] HackerOne / Bugcrowd integration (draft only)
 - [ ] Release automation (cargo-dist): signed binaries, checksums, crates.io publish
 - [ ] GitHub Action and Docker image
-- [ ] Fuzz targets (cargo-fuzz) for every parser of untrusted input
+- [x] Fuzz targets (cargo-fuzz) for every parser of untrusted input, a stable-Rust smoke test, and a CI fuzz job
 - [x] Optional `web-active` reflection probe with strict opt-in
 - [x] Follow-up tracker and deadline reminders (`disclosure status`)
 - [x] Public advisory generator

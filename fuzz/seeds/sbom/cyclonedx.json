@@ -1,0 +1,1 @@
+{"bomFormat":"CycloneDX","components":[{"purl":"pkg:pypi/jinja2@2.10","components":[{"purl":"pkg:npm/%40scope/pkg@1.0.0"}]}]}

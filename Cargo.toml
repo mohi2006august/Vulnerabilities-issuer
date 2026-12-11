@@ -41,6 +41,10 @@ rustls-platform-verifier = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "std"] }
 
+[features]
+# Exposes parser entry points for the cargo-fuzz targets in fuzz/; not a public API.
+fuzzing = []
+
 [dev-dependencies]
 # Already in the tree through axum; drives the router in-process in API tests.
 tower = { version = "0.5", default-features = false, features = ["util"] }

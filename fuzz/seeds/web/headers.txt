@@ -1,0 +1,6 @@
+https://example.com/
+content-type: text/html
+strict-transport-security: max-age=300
+set-cookie: session=1; Path=/
+access-control-allow-origin: https://bugraiser-cors-check.invalid
+access-control-allow-credentials: true

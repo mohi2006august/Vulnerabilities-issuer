@@ -74,7 +74,7 @@ Read [AGENTS.md](AGENTS.md). It sets the rules for keeping changes small and avo
 - Libraries use `thiserror`; the CLI binary uses `anyhow`.
 - Use `tracing` for logs. Never log secrets, tokens, or unredacted evidence.
 - All network access goes through the shared client in `bugraiser-core` (scope check, rate limit, audit).
-- Parsers of untrusted input need size limits and, where practical, a fuzz target.
+- Parsers of untrusted input need size limits and a fuzz entry point in `bugraiser::fuzzing` (see [fuzz/README.md](fuzz/README.md)), plus seeds in `fuzz/seeds/`.
 - Public items have doc comments (`#![warn(missing_docs)]` in library crates).
 - Prefer small pure functions; keep I/O at the edges.
 - MSRV changes need a note in `CHANGELOG.md`.

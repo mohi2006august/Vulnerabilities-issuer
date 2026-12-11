@@ -1,0 +1,7 @@
+version = 1
+[storage]
+path = "x.db"
+[api]
+port = 4321
+[safety]
+responsible_use_accepted = 2026-12-11

@@ -1,0 +1,5 @@
+/.git/HEAD
+User-agent: *
+Disallow: /private
+Allow: /private/ok
+Disallow: /*.env$
