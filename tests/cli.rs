@@ -22,8 +22,13 @@ impl Sandbox {
     }
 
     fn run(&self, args: &[&str]) -> Output {
+        self.run_with(args, &[])
+    }
+
+    fn run_with(&self, args: &[&str], envs: &[(&str, &str)]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_bugraiser"))
             .args(args)
+            .envs(envs.iter().copied())
             .current_dir(&self.dir)
             .env("BUGRAISER_DATABASE", self.path("test.db"))
             .env("HOME", &self.dir)
@@ -301,4 +306,52 @@ fn stop_and_sbom_export_work_without_network() {
         serde_json::from_str(&std::fs::read_to_string(&sbom).unwrap()).unwrap();
     assert_eq!(document["bomFormat"], "CycloneDX");
     assert_eq!(document["components"][0]["purl"], "pkg:cargo/time@0.1.43");
+}
+
+#[test]
+fn plugins_get_the_request_on_stdin_and_no_inherited_tokens() {
+    let sandbox = Sandbox::new();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/plugin");
+    let command = if cfg!(windows) {
+        r#"["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "./plugin.ps1"]"#
+    } else {
+        r#"["sh", "./plugin.sh"]"#
+    };
+    let plugin = sandbox.path("plugin");
+    std::fs::create_dir_all(&plugin).unwrap();
+    for script in ["plugin.ps1", "plugin.sh"] {
+        std::fs::copy(fixture.join(script), plugin.join(script)).unwrap();
+    }
+    let manifest = plugin.join("bugraiser-plugin.toml");
+    let write_manifest = |extra: &str| {
+        std::fs::write(
+            &manifest,
+            format!("name = \"demo\"\nversion = \"0.1.0\"\ncategory = \"sast\"\n{extra}command = {command}\n"),
+        )
+        .unwrap();
+    };
+    write_manifest("");
+    let project = sandbox.path("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let output = sandbox.run_with(
+        &["scan", "plugin", path_arg(&manifest), path_arg(&project)],
+        &[("GITHUB_TOKEN", "ghp_test_value_that_must_not_reach_plugins")],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains("The plugin reported 1 findings."),
+        "{stdout}"
+    );
+    let list = sandbox.ok(&["findings", "list"]);
+    assert!(list.contains("Protocol 1 clean"), "{list}");
+
+    write_manifest("network = true\n");
+    let refused = sandbox.fails(&["scan", "plugin", path_arg(&manifest), path_arg(&project)]);
+    assert!(refused.contains("network access"), "{refused}");
 }

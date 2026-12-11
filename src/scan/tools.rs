@@ -77,6 +77,7 @@ fn execute(
     work: &WorkDir,
     program: &str,
     args: &[&OsStr],
+    stdin: Option<&Path>,
     timeout: Duration,
 ) -> Result<ExitStatus, Error> {
     let mut command = Command::new(program);
@@ -84,7 +85,10 @@ fn execute(
         .args(args)
         .current_dir(&work.0)
         .env_clear()
-        .stdin(Stdio::null())
+        .stdin(match stdin {
+            Some(path) => Stdio::from(File::open(path)?),
+            None => Stdio::null(),
+        })
         .stdout(File::create(work.0.join("stdout"))?)
         .stderr(File::create(work.0.join("stderr"))?);
     for name in PASSTHROUGH_ENV {
@@ -156,8 +160,27 @@ fn read_output(path: &Path) -> Result<String, Error> {
 pub(crate) fn run(program: &str, args: &[&str], timeout: Duration) -> Result<String, Error> {
     let work = WorkDir::new()?;
     let args = args.iter().map(OsStr::new).collect::<Vec<_>>();
-    execute(&work, program, &args, timeout)?;
+    execute(&work, program, &args, None, timeout)?;
     read_output(&work.0.join("stdout"))
+}
+
+/// Runs a plugin: writes `request` to its standard input and returns its exit
+/// status, its standard output (at most 32 MiB), and the start of its standard error.
+pub(crate) fn run_plugin(
+    program: &str,
+    args: &[&str],
+    request: &[u8],
+    timeout: Duration,
+) -> Result<(ExitStatus, String, String), Error> {
+    let work = WorkDir::new()?;
+    let request_path = work.0.join("request.json");
+    std::fs::write(&request_path, request)?;
+    let args = args.iter().map(OsStr::new).collect::<Vec<_>>();
+    let status = execute(&work, program, &args, Some(&request_path), timeout)?;
+    let stderr = std::fs::read(work.0.join("stderr"))
+        .map(|bytes| String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]).into_owned())
+        .unwrap_or_default();
+    Ok((status, read_output(&work.0.join("stdout"))?, stderr))
 }
 
 /// Runs one external scanner over `root` and maps its report to findings.
@@ -239,7 +262,7 @@ pub(crate) fn scan(
         }
     };
     args.extend([report.as_os_str(), root.as_os_str()]);
-    let status = execute(&work, program, &args, SCAN_TIMEOUT)?;
+    let status = execute(&work, program, &args, None, SCAN_TIMEOUT)?;
     if !status.success() {
         return Err(invalid(format!("{program} failed ({status})")));
     }
