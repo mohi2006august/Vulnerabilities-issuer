@@ -4,17 +4,28 @@ use std::{env, net::SocketAddr, sync::Arc};
 
 use axum::{
     Extension, Json, Router,
-    extract::{Path, Query, Request, State},
-    http::{HeaderMap, StatusCode, header::AUTHORIZATION},
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
+    http::{
+        HeaderMap, Method, StatusCode,
+        header::{AUTHORIZATION, CONTENT_TYPE},
+    },
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use clap::ValueEnum;
 use constant_time_eq::constant_time_eq;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
-use crate::store::{ApiError, AppState, Finding, NewFinding, Role};
+use crate::{
+    MAX_IMPORT_BYTES,
+    cli::Progress,
+    disclosure::deadlines,
+    intel::duplicate_groups,
+    report::{ReportTemplate, render_report, sarif_inputs},
+    store::{ApiError, AppState, AuditCheck, Finding, NewFinding, Role},
+};
 
 pub(crate) const MAX_BODY_BYTES: usize = 64 * 1024;
 pub(crate) const API_PAGE_SIZE: u32 = 100;
@@ -28,6 +39,30 @@ pub(crate) struct ReviewDecision {
 pub(crate) struct FindingsQuery {
     pub(crate) limit: Option<u32>,
     pub(crate) offset: Option<u32>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ReportQuery {
+    template: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ProgressUpdate {
+    status: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct NewEvidence {
+    contents: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AnchorQuery {
+    expected: Option<String>,
+}
+
+fn bad_request(message: &'static str) -> ApiError {
+    ApiError(StatusCode::BAD_REQUEST, message)
 }
 
 pub(crate) async fn health() -> Json<serde_json::Value> {
@@ -73,6 +108,149 @@ pub(crate) async fn get_finding(
     Ok(Json(json!({ "finding": finding, "audit": audit })))
 }
 
+/// Evidence metadata for one finding. Reviewers only (see the middleware).
+pub(crate) async fn list_evidence(
+    Extension(state): Extension<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    state.get_finding(&id)?;
+    let items = state
+        .list_evidence(&id)?
+        .into_iter()
+        .map(|(evidence_id, bytes, created_at)| {
+            json!({ "id": evidence_id, "bytes": bytes, "created_at": created_at })
+        })
+        .collect::<Vec<_>>();
+    Ok(Json(json!(items)))
+}
+
+/// Stores redacted text evidence (sealed when an evidence key is configured).
+pub(crate) async fn add_evidence(
+    Extension(state): Extension<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<NewEvidence>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let evidence_id = state.add_evidence(&id, &input.contents)?;
+    Ok((StatusCode::CREATED, Json(json!({ "id": evidence_id }))))
+}
+
+/// One evidence record as text, decrypted if needed.
+pub(crate) async fn get_evidence(
+    Extension(state): Extension<AppState>,
+    Path(id): Path<String>,
+) -> Result<String, ApiError> {
+    state.export_evidence(&id)
+}
+
+/// A Markdown report draft. Nothing is written or sent.
+pub(crate) async fn draft_report(
+    Extension(state): Extension<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<ReportQuery>,
+) -> Result<Response, ApiError> {
+    let template = match query.template.as_deref().unwrap_or("security") {
+        "security" => ReportTemplate::Security,
+        "bug" => ReportTemplate::Bug,
+        "website" => ReportTemplate::Website,
+        _ => return Err(bad_request("template must be security, bug, or website")),
+    };
+    let report = render_report(&state.get_finding(&id)?, &template);
+    Ok(([(CONTENT_TYPE, "text/markdown; charset=utf-8")], report).into_response())
+}
+
+/// Records disclosure progress, with the same transitions as `findings mark`.
+pub(crate) async fn record_progress(
+    Extension(state): Extension<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<ProgressUpdate>,
+) -> Result<Json<Finding>, ApiError> {
+    let progress = Progress::from_str(&input.status, true)
+        .map_err(|_| bad_request("status must be submitted, acknowledged, fixed, or disclosed"))?;
+    let (to, from) = progress.transition();
+    Ok(Json(state.set_status(&id, from, to, None)?))
+}
+
+/// Submitted findings with their follow-up and disclosure dates (Unix seconds).
+pub(crate) async fn disclosure_status(
+    Extension(state): Extension<AppState>,
+) -> Result<Json<Value>, ApiError> {
+    let entries = state
+        .submissions()?
+        .into_iter()
+        .map(|(finding, submitted_at)| {
+            let (follow_up_due, disclosure_deadline) = deadlines(submitted_at, &finding.status);
+            json!({
+                "id": finding.id,
+                "title": finding.title,
+                "status": finding.status,
+                "submitted_at": submitted_at,
+                "follow_up_due": follow_up_due,
+                "disclosure_deadline": disclosure_deadline
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(Json(json!(entries)))
+}
+
+/// Groups of stored findings that look like the same issue.
+pub(crate) async fn duplicates(
+    Extension(state): Extension<AppState>,
+) -> Result<Json<Value>, ApiError> {
+    let findings = state.all_findings()?;
+    let groups = duplicate_groups(&findings)
+        .into_iter()
+        .map(|group| {
+            group
+                .iter()
+                .map(|finding| json!({ "id": finding.id, "title": finding.title, "status": finding.status }))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    Ok(Json(json!(groups)))
+}
+
+/// Recomputes the audit hash chain, optionally checking a recorded anchor.
+pub(crate) async fn verify_audit(
+    Extension(state): Extension<AppState>,
+    Query(query): Query<AnchorQuery>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(
+        match state.verify_audit(query.expected.as_deref())? {
+            AuditCheck::Intact { entries, head } => {
+                json!({ "intact": true, "entries": entries, "head": head })
+            }
+            AuditCheck::Altered(id) => json!({ "intact": false, "altered_entry": id }),
+            AuditCheck::AnchorMissing => json!({ "intact": false, "anchor_missing": true }),
+        },
+    ))
+}
+
+/// Imports a JSON array of findings or a SARIF 2.1.0 log (up to 8 MiB). Every
+/// imported finding needs review; already stored fingerprints are skipped.
+pub(crate) async fn import(
+    Extension(state): Extension<AppState>,
+    Path(format): Path<String>,
+    body: String,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let inputs = match format.as_str() {
+        "json" => serde_json::from_str::<Vec<NewFinding>>(&body)
+            .map_err(|_| bad_request("the body must be a JSON array of findings"))?,
+        "sarif" => sarif_inputs(&body).map_err(|_| bad_request("the body must be SARIF 2.1.0"))?,
+        _ => {
+            return Err(ApiError(
+                StatusCode::NOT_FOUND,
+                "format must be json or sarif",
+            ));
+        }
+    };
+    let total = inputs.len();
+    let stored = state.add_findings(inputs, Some(&format!("{format} import via API")))?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "stored": stored.len(), "skipped": total - stored.len() })),
+    ))
+}
+
 pub(crate) fn api_token_matches(headers: &HeaderMap, expected: &str) -> bool {
     let Some(provided) = headers
         .get(AUTHORIZATION)
@@ -115,8 +293,16 @@ pub(crate) async fn require_api_token(
     let Some((name, role)) = identity else {
         return ApiError(StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     };
-    if request.method() != axum::http::Method::GET && role == Role::Viewer {
-        return ApiError(StatusCode::FORBIDDEN, "viewers can only read").into_response();
+    // Viewers read findings, drafts, and status; evidence may hold sensitive
+    // reproduction details, so only reviewers see it.
+    if role == Role::Viewer
+        && (request.method() != Method::GET || request.uri().path().contains("/evidence"))
+    {
+        return ApiError(
+            StatusCode::FORBIDDEN,
+            "viewers can only read findings, drafts, and status",
+        )
+        .into_response();
     }
     if !state.within_rate_limit(&name) {
         return ApiError(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded").into_response();
@@ -180,7 +366,21 @@ fn router(state: AppState) -> Router {
         .route("/api/v1/findings", get(list_findings).post(create_finding))
         .route("/api/v1/findings/{id}", get(get_finding))
         .route("/api/v1/findings/{id}/decision", post(decide_finding))
-        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .route(
+            "/api/v1/findings/{id}/evidence",
+            get(list_evidence).post(add_evidence),
+        )
+        .route("/api/v1/findings/{id}/report", get(draft_report))
+        .route("/api/v1/findings/{id}/progress", post(record_progress))
+        .route("/api/v1/evidence/{id}", get(get_evidence))
+        .route("/api/v1/disclosure/status", get(disclosure_status))
+        .route("/api/v1/duplicates", get(duplicates))
+        .route("/api/v1/audit/verify", get(verify_audit))
+        .route(
+            "/api/v1/import/{format}",
+            post(import).layer(DefaultBodyLimit::max(MAX_IMPORT_BYTES as usize)),
+        )
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_api_token,
@@ -346,6 +546,187 @@ mod tests {
                 .await
             ),
             StatusCode::PAYLOAD_TOO_LARGE
+        );
+
+        // Review workflow routes.
+        let evidence = r#"{"contents":"steps: token=hunter2"}"#;
+        let evidence_path = format!("/api/v1/findings/{id}/evidence");
+        assert_eq!(
+            status(call(&app, "POST", &evidence_path, Some(&viewer), Some(evidence)).await),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(call(&app, "GET", &evidence_path, Some(&viewer), None).await),
+            StatusCode::FORBIDDEN
+        );
+        let (added, body) = call(
+            &app,
+            "POST",
+            &evidence_path,
+            Some(&reviewer),
+            Some(evidence),
+        )
+        .await;
+        assert_eq!(added, StatusCode::CREATED);
+        let evidence_id = body["id"].as_str().unwrap().to_owned();
+        let (_, listed) = call(&app, "GET", &evidence_path, Some(&reviewer), None).await;
+        assert_eq!(listed[0]["id"], evidence_id.as_str());
+        assert_eq!(
+            status(
+                call(
+                    &app,
+                    "GET",
+                    &format!("/api/v1/evidence/{evidence_id}"),
+                    Some(&viewer),
+                    None
+                )
+                .await
+            ),
+            StatusCode::FORBIDDEN
+        );
+        let raw = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get(format!("/api/v1/evidence/{evidence_id}"))
+                    .header(AUTHORIZATION, format!("Bearer {reviewer}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let text = axum::body::to_bytes(raw.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(&text[..], b"steps: token=[REDACTED]");
+
+        let report = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get(format!("/api/v1/findings/{id}/report?template=bug"))
+                    .header(AUTHORIZATION, format!("Bearer {viewer}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.status(), StatusCode::OK);
+        assert!(
+            report.headers()[CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("text/markdown")
+        );
+        assert_eq!(
+            status(
+                call(
+                    &app,
+                    "GET",
+                    &format!("/api/v1/findings/{id}/report?template=x"),
+                    Some(&viewer),
+                    None
+                )
+                .await
+            ),
+            StatusCode::BAD_REQUEST
+        );
+
+        let progress = format!("/api/v1/findings/{id}/progress");
+        assert_eq!(
+            status(
+                call(
+                    &app,
+                    "POST",
+                    &progress,
+                    Some(&reviewer),
+                    Some(r#"{"status":"fixed"}"#)
+                )
+                .await
+            ),
+            StatusCode::CONFLICT
+        );
+        let (_, submitted) = call(
+            &app,
+            "POST",
+            &progress,
+            Some(&reviewer),
+            Some(r#"{"status":"submitted"}"#),
+        )
+        .await;
+        assert_eq!(submitted["status"], "submitted");
+        let (_, disclosure) = call(
+            &app,
+            "GET",
+            "/api/v1/disclosure/status",
+            Some(&viewer),
+            None,
+        )
+        .await;
+        assert_eq!(disclosure[0]["id"], id);
+        assert!(disclosure[0]["follow_up_due"].is_i64());
+
+        let sarif = r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"Semgrep"}},"results":[{"ruleId":"CVE-2021-1","message":{"text":"API finding"}}]}]}"#;
+        let (imported, counts) = call(
+            &app,
+            "POST",
+            "/api/v1/import/sarif",
+            Some(&reviewer),
+            Some(sarif),
+        )
+        .await;
+        assert_eq!(
+            (imported, counts["stored"].as_u64()),
+            (StatusCode::CREATED, Some(1))
+        );
+        assert_eq!(
+            status(
+                call(
+                    &app,
+                    "POST",
+                    "/api/v1/import/xml",
+                    Some(&reviewer),
+                    Some(sarif)
+                )
+                .await
+            ),
+            StatusCode::NOT_FOUND
+        );
+        // Larger than the 64 KiB default limit; the import route allows 8 MiB.
+        let large = format!(
+            "[{}]",
+            vec![r#"{"title":"pad","target":"p","scanner":"s","references":["CVE-2021-1"]}"#; 1500]
+                .join(",")
+        );
+        assert!(large.len() > MAX_BODY_BYTES);
+        let (imported, counts) = call(
+            &app,
+            "POST",
+            "/api/v1/import/json",
+            Some(&reviewer),
+            Some(&large),
+        )
+        .await;
+        assert_eq!(
+            (
+                imported,
+                counts["stored"].as_u64(),
+                counts["skipped"].as_u64()
+            ),
+            (StatusCode::CREATED, Some(1), Some(1499))
+        );
+        let (_, groups) = call(&app, "GET", "/api/v1/duplicates", Some(&viewer), None).await;
+        assert!(
+            groups
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|group| group.as_array().unwrap().len() == 2)
+        );
+        let (_, audit) = call(&app, "GET", "/api/v1/audit/verify", Some(&viewer), None).await;
+        assert_eq!(audit["intact"], true);
+        let anchor = format!("/api/v1/audit/verify?expected={}", "0".repeat(64));
+        assert_eq!(
+            call(&app, "GET", &anchor, Some(&viewer), None).await.1["anchor_missing"],
+            true
         );
 
         state.revoke_user("viewer").unwrap();
