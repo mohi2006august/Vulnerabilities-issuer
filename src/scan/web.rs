@@ -1,16 +1,20 @@
-//! Passive checks of an authorized website: security headers, cookie flags, CORS,
-//! the HTTP-to-HTTPS redirect, security.txt, and two exposed-file probes.
+//! Checks of an authorized website: the TLS certificate, security headers, cookie
+//! flags, CORS, the HTTP-to-HTTPS redirect, security.txt, and two exposed-file
+//! probes. With `--active` and `allow_active = true` in the authorization file, query
+//! parameters are also probed for unescaped reflection.
 //!
-//! Every request (including each redirect hop) is checked against the
+//! Every connection (including each redirect hop) is checked against the
 //! authorization file, requests are sequential with a one-second gap, robots.txt is
 //! honoured for the probes, and only ordinary GET requests are sent.
 
 use std::{
+    net::{TcpStream, ToSocketAddrs},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 
-use chrono::{NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use regex::Regex;
 use ureq::{
     Agent, Body,
@@ -32,6 +36,10 @@ const MAX_ROBOTS_BYTES: u64 = 512 * 1024;
 const MAX_SECURITY_TXT_BYTES: u64 = 32 * 1024;
 const HSTS_MIN_SECONDS: u64 = 15_768_000;
 const CORS_PROBE_ORIGIN: &str = "https://bugraiser-cors-check.invalid";
+const TLS_TIMEOUT: Duration = Duration::from_secs(10);
+const CERTIFICATE_WARNING_DAYS: i64 = 30;
+const MAX_ACTIVE_PARAMETERS: usize = 10;
+const MAX_ACTIVE_BODY_BYTES: u64 = 1024 * 1024;
 const VERSION_HEADERS: [&str; 4] = [
     "server",
     "x-powered-by",
@@ -79,6 +87,33 @@ struct Client<'a> {
 }
 
 impl Client<'_> {
+    fn pace(&mut self) {
+        if let Some(gap) = self
+            .last_request
+            .and_then(|last| REQUEST_GAP.checked_sub(last.elapsed()))
+        {
+            thread::sleep(gap);
+        }
+        self.last_request = Some(Instant::now());
+    }
+
+    /// Checks the TLS certificate of `authority` (host or host:port).
+    fn tls(&mut self, authority: &str) -> Result<Vec<Check>, Error> {
+        authorize_target(
+            self.authorization,
+            &format!("https://{authority}/"),
+            self.today,
+        )
+        .map_err(|reason| invalid(format!("{authority}: {reason}")))?;
+        crate::scan::check_stop()?;
+        self.pace();
+        let uri: Uri = format!("https://{authority}/")
+            .parse()
+            .map_err(|_| invalid("invalid host"))?;
+        let host = uri.host().ok_or_else(|| invalid("invalid host"))?;
+        tls_checks(host, uri.port_u16().unwrap_or(443), Utc::now())
+    }
+
     /// GETs `url`, following up to five redirects that stay in the authorized scope.
     /// Returns the final URL and response.
     fn get(&mut self, url: &str, origin: Option<&str>) -> Result<(String, Response<Body>), Error> {
@@ -86,13 +121,7 @@ impl Client<'_> {
         for _ in 0..=MAX_REDIRECTS {
             authorize_target(self.authorization, &url, self.today)
                 .map_err(|reason| invalid(format!("{url}: {reason}")))?;
-            if let Some(gap) = self
-                .last_request
-                .and_then(|last| REQUEST_GAP.checked_sub(last.elapsed()))
-            {
-                thread::sleep(gap);
-            }
-            self.last_request = Some(Instant::now());
+            self.pace();
             let mut request = self.agent.get(&url);
             if let Some(origin) = origin {
                 request = request.header("origin", origin);
@@ -134,12 +163,180 @@ fn resolve(base: &str, location: &str) -> Result<String, Error> {
     Ok(resolved)
 }
 
+/// Completes one TLS handshake and reports an untrusted or soon-to-expire
+/// certificate and missing TLS 1.3. Legacy protocol versions cannot be tested:
+/// rustls never offers TLS 1.0 or 1.1.
+fn tls_checks(host: &str, port: u16, now: DateTime<Utc>) -> Result<Vec<Check>, Error> {
+    let tls_error = |error: rustls::Error| invalid(format!("TLS setup failed: {error}"));
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let verifier = rustls_platform_verifier::Verifier::new(provider.clone()).map_err(tls_error)?;
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(tls_error)?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_no_client_auth();
+    let name = rustls::pki_types::ServerName::try_from(host.to_owned())
+        .map_err(|_| invalid("invalid TLS server name"))?;
+    let mut connection =
+        rustls::ClientConnection::new(Arc::new(config), name).map_err(tls_error)?;
+    let address = (host, port)
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| invalid(format!("{host} did not resolve")))?;
+    let mut socket = TcpStream::connect_timeout(&address, TLS_TIMEOUT)?;
+    socket.set_read_timeout(Some(TLS_TIMEOUT))?;
+    socket.set_write_timeout(Some(TLS_TIMEOUT))?;
+    while connection.is_handshaking() {
+        if let Err(error) = connection.complete_io(&mut socket) {
+            // rustls reports certificate failures as InvalidData wrapping its error.
+            return match error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+            {
+                Some(rustls::Error::InvalidCertificate(reason)) => Ok(vec![Check::new(
+                    "tls:certificate",
+                    "TLS certificate is not trusted",
+                    "high",
+                    format!(
+                        "Certificate validation failed ({reason:?}). Browsers show an error, and users who click through can be intercepted."
+                    ),
+                )]),
+                Some(other) => Err(invalid(format!("TLS handshake failed: {other}"))),
+                None => Err(error.into()),
+            };
+        }
+    }
+    let mut checks = Vec::new();
+    if let Some(expires) = connection
+        .peer_certificates()
+        .and_then(|certificates| certificates.first())
+        .and_then(|leaf| not_after(leaf.as_ref()))
+    {
+        let days = (expires - now).num_days();
+        if days < CERTIFICATE_WARNING_DAYS {
+            checks.push(Check::new(
+                "tls:certificate-expiry",
+                format!("TLS certificate expires in {days} days"),
+                if days < 7 { "medium" } else { "low" },
+                format!("The certificate is valid until {expires}. Renew it before then."),
+            ));
+        }
+    }
+    if connection.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_2) {
+        checks.push(Check::new(
+            "tls:no-tls13",
+            "TLS 1.3 is not supported",
+            "info",
+            "The server chose TLS 1.2 although TLS 1.3 was offered.",
+        ));
+    }
+    Ok(checks)
+}
+
+/// Splits one DER element into its tag, contents, and the bytes after it.
+fn der_element(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = input.split_first()?;
+    let (&first, rest) = rest.split_first()?;
+    let (length, rest) = if first < 0x80 {
+        (usize::from(first), rest)
+    } else {
+        let count = usize::from(first & 0x7f);
+        if count == 0 || count > 4 || rest.len() < count {
+            return None;
+        }
+        let length = rest[..count]
+            .iter()
+            .fold(0usize, |length, byte| (length << 8) | usize::from(*byte));
+        (length, &rest[count..])
+    };
+    (rest.len() >= length).then(|| (tag, &rest[..length], &rest[length..]))
+}
+
+/// Reads `notAfter` from a DER X.509 certificate: Certificate → TBSCertificate →
+/// [optional version], serial, signature algorithm, issuer, validity.
+fn not_after(certificate: &[u8]) -> Option<DateTime<Utc>> {
+    let (_, certificate, _) = der_element(certificate)?;
+    let (_, tbs, _) = der_element(certificate)?;
+    let (tag, _, after_version) = der_element(tbs)?;
+    let mut rest = if tag == 0xa0 { after_version } else { tbs };
+    for _ in 0..3 {
+        rest = der_element(rest)?.2;
+    }
+    let (_, validity, _) = der_element(rest)?;
+    let (_, _, after_not_before) = der_element(validity)?;
+    let (tag, time, _) = der_element(after_not_before)?;
+    let time = std::str::from_utf8(time).ok()?;
+    let time = match tag {
+        // UTCTime has a two-digit year: 50–99 are 19xx, 00–49 are 20xx.
+        0x17 => format!("{}{time}", if time.get(..2)? >= "50" { "19" } else { "20" }),
+        0x18 => time.to_owned(),
+        _ => return None,
+    };
+    NaiveDateTime::parse_from_str(&time, "%Y%m%d%H%M%SZ")
+        .ok()
+        .map(|time| time.and_utc())
+}
+
+/// Opt-in active check: puts a harmless marker containing `<`, `"`, and `'` into each
+/// query parameter of `url`, one at a time, and reports parameters whose value comes
+/// back unescaped in HTML. Nothing executes; the marker is not a script.
+fn reflection_checks(client: &mut Client, url: &str) -> Result<Vec<Check>, Error> {
+    let Some((base, query)) = url.split_once('?') else {
+        return Ok(Vec::new());
+    };
+    let pairs = query
+        .split('#')
+        .next()
+        .unwrap_or_default()
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .take(MAX_ACTIVE_PARAMETERS)
+        .collect::<Vec<_>>();
+    let marker = format!("bgr{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+    let mut checks = Vec::new();
+    for (index, pair) in pairs.iter().enumerate() {
+        let name = pair.split('=').next().unwrap_or_default();
+        let probe = pairs
+            .iter()
+            .enumerate()
+            .map(|(other, pair)| {
+                if other == index {
+                    format!("{name}={marker}%3Cx%22%27%3E")
+                } else {
+                    (*pair).to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+        let (_, mut response) = client.get(&format!("{base}?{probe}"), None)?;
+        let html = header(response.headers(), "content-type")
+            .is_some_and(|value| value.to_ascii_lowercase().starts_with("text/html"));
+        let body = http::read_body(&mut response, MAX_ACTIVE_BODY_BYTES)?;
+        if html && body.contains(&format!("{marker}<x\"'>")) {
+            let name = name.chars().take(64).collect::<String>();
+            checks.push(
+                Check::new(
+                    format!("reflected-input:{name}"),
+                    format!("Parameter {name} is reflected without HTML escaping (possible XSS)"),
+                    "high",
+                    "A harmless marker containing <, \", and ' came back unescaped in an HTML response. Confirm manually with a benign payload before reporting.",
+                )
+                .vulnerability(),
+            );
+        }
+    }
+    Ok(checks)
+}
+
 /// Scans an authorized site. Fails before any request if the authorization does
-/// not cover the URL today.
+/// not cover the URL today, and before active probes unless the authorization
+/// file sets `allow_active = true`.
 pub(crate) fn scan(
     authorization: &AuthorizationFile,
     url: &str,
     today: NaiveDate,
+    active: bool,
 ) -> Result<Vec<NewFinding>, Error> {
     let uri: Uri = url
         .parse()
@@ -151,6 +348,19 @@ pub(crate) fn scan(
     };
     let authority = authority.as_str().to_owned();
     authorize_target(authorization, url, today).map_err(invalid)?;
+    if active && !authorization.allow_active {
+        return Err(invalid(
+            "active checks need `allow_active = true` in the authorization file",
+        ));
+    }
+    let reference = format!(
+        "{} scan authorized by {} ({}) for {}; evidence: {}.",
+        if active { "Active" } else { "Passive" },
+        authorization.authorized_by,
+        authorization.contact,
+        authorization.target,
+        authorization.evidence
+    );
     let mut client = Client {
         agent: http::agent(),
         authorization,
@@ -158,6 +368,18 @@ pub(crate) fn scan(
         last_request: None,
     };
     let mut checks = Vec::new();
+
+    // Check the certificate first: an untrusted one makes every HTTPS fetch fail.
+    if uri.scheme_str() == Some("https") {
+        checks.extend(client.tls(&authority)?);
+        if checks.iter().any(|check| check.id == "tls:certificate") {
+            return Ok(to_findings(
+                checks,
+                &format!("https://{authority}"),
+                &reference,
+            ));
+        }
+    }
 
     let (final_url, response) = client.get(url, None)?;
     checks.extend(header_checks(&final_url, response.headers()));
@@ -216,6 +438,8 @@ pub(crate) fn scan(
         },
         Err(_) => None,
     };
+    // The robots.txt fetch tolerates network errors, but must not swallow a stop.
+    crate::scan::check_stop()?;
     for (path, matches, title, description) in [
         (
             "/.git/HEAD",
@@ -250,18 +474,18 @@ pub(crate) fn scan(
         }
     }
 
-    let reference = format!(
-        "Passive scan authorized by {} ({}) for {}; evidence: {}.",
-        authorization.authorized_by,
-        authorization.contact,
-        authorization.target,
-        authorization.evidence
-    );
-    Ok(checks
+    if active {
+        checks.extend(reflection_checks(&mut client, url)?);
+    }
+    Ok(to_findings(checks, &origin, &reference))
+}
+
+fn to_findings(checks: Vec<Check>, origin: &str, reference: &str) -> Vec<NewFinding> {
+    checks
         .into_iter()
         .map(|check| NewFinding {
             title: check.title,
-            target: origin.clone(),
+            target: origin.to_owned(),
             scanner: "bugraiser-web".to_owned(),
             component: Some(check.id.clone()),
             severity: Some(check.severity.to_owned()),
@@ -270,9 +494,9 @@ pub(crate) fn scan(
             references: Vec::new(),
             cvss_vector: None,
             confidence: Some(0.95),
-            fingerprint: Some(intel::fingerprint(&["web", &origin, &check.id])),
+            fingerprint: Some(intel::fingerprint(&["web", origin, &check.id])),
         })
-        .collect())
+        .collect()
 }
 
 fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -613,6 +837,22 @@ mod tests {
         ));
         assert!(!robots_allows("User-agent: *\nDisallow: /*.env$", "/.env"));
         assert!(robots_allows("", "/.env"));
+    }
+
+    #[test]
+    fn reads_certificate_expiry_from_der() {
+        // Self-signed test certificate with notAfter 2030-01-02T03:04:05Z.
+        let der = "308201873082012da003020102021453c6f4f4a036a22555dac598f96b2076447e6ce4300a06082a8648ce3d04030230193117301506035504030c0e6275677261697365722e74657374301e170d3236313231313131323234325a170d3330303130323033303430355a30193117301506035504030c0e6275677261697365722e746573743059301306072a8648ce3d020106082a8648ce3d03010703420004d811ef19023ddcfaa360a3debd575ea8bd607ae43f0332f9b40b7b70e152a600e64c5f37e188df3d51ea917bb5f7da7c5842fa16889351837d9b43abed9ff803a3533051301d0603551d0e041604141054f04d1ae93425eee8ec3d6ccee1648de6a3d3301f0603551d230418301680141054f04d1ae93425eee8ec3d6ccee1648de6a3d3300f0603551d130101ff040530030101ff300a06082a8648ce3d040302034800304502210086b5a52d890b1e624e792fe31fac48209ed682a36b81959f5af44e3a4e0e15d0022008221406dda0195bfec00e60313f0dc73a556db93d16a0852420cb81e312f640";
+        let bytes = (0..der.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&der[index..index + 2], 16).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            not_after(&bytes).unwrap().to_rfc3339(),
+            "2030-01-02T03:04:05+00:00"
+        );
+        assert!(not_after(&bytes[..40]).is_none());
+        assert!(not_after(&[0x30, 0x84, 0xff, 0xff, 0xff, 0xff]).is_none());
     }
 
     #[test]

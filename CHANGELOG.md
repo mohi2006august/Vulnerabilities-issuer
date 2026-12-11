@@ -30,6 +30,12 @@ All notable changes are documented here. The format follows
 - `findings show`, `findings verify`, and `findings mark` for disclosure progress; `GET /api/v1/findings/{id}`; `--version`.
 - Dependencies: `ureq` with `rustls`/`aws-lc-rs` and the OS trust store (HTTP client), `aws-lc-rs` (SHA-256), `cvss` (CVSS 3.x/4.0 scoring), and `thiserror` (crate error type).
 
+- `scan host` covers Debian, Ubuntu, Alpine, AlmaLinux, and Rocky system packages; `scan sbom` (CycloneDX/SPDX JSON) and `sbom export` (CycloneDX 1.5).
+- `scan site` checks the TLS certificate first and offers an opt-in `--active` reflection probe gated by `allow_active = true`; website scans require `init --accept-responsible-use`.
+- GitLab (confidential and public), Codeberg/Forgejo, Bugzilla, and Jira issue channels (Bugzilla and Jira refuse security findings unless a security group or level is configured), GitLab route discovery, and `disclosure advisory` drafts gated on fix, disclosure, or the 90-day deadline.
+- `init`, `stop` (cross-process kill switch; external tools are killed with their process tree), `RUST_LOG` diagnostics via `tracing`.
+- API users with viewer/reviewer roles, per-user rate limits, and actor attribution in audit entries; evidence encryption (`BUGRAISER_EVIDENCE_KEY`, AES-256-GCM); `audit head` and `audit verify --expected`.
+
 ### Changed
 - Findings gain kind, details, references, CVSS vector and score, confidence, and a fingerprint; existing databases are migrated in place. Findings whose fingerprint is already stored are skipped on scan and import (manual and API additions return 409).
 - Audit entries are SHA-256 hash-chained (`audit verify`) and now also record verification, drafts, routing, evidence changes, and submissions.

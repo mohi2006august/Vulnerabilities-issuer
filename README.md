@@ -18,16 +18,17 @@ Finding a bug is easy. Reporting it well is hard: you need to check for duplicat
 
 | Area | What it does |
 |---|---|
-| Scanners | Lockfile dependency audit against OSV, committed-secret patterns, Semgrep/Trivy/gitleaks wrappers, passive website checks, installed pip/npm/cargo packages |
+| Scanners | Lockfile and SBOM dependency audit against OSV, committed-secret patterns, Semgrep/Trivy/gitleaks wrappers, TLS and passive website checks (plus an opt-in active probe), installed pip/npm/cargo and Linux system packages |
 | Verification | Confidence scores, re-running the original check (`findings verify`), filtering with `--min-confidence` |
 | Deduplication | Fingerprints skip repeated findings; alias grouping (CVE/GHSA); searches the target repository's advisories and issues |
 | Severity and intelligence | CVSS 3.x/4.0 scoring, OSV advisory lookup with EPSS and CISA KEV context |
 | Report builder | Markdown drafts from templates; sending requires a completed draft and `--confirm` |
-| Disclosure router | Finds `SECURITY.md`, `security.txt`, and GitHub Private Vulnerability Reporting; submits to GitHub or writes an unsent email |
+| Disclosure router | Finds `SECURITY.md`, `security.txt`, GitHub Private Vulnerability Reporting, and GitLab contacts; submits to GitHub, GitLab, Codeberg, Bugzilla, or Jira, writes an unsent email, and drafts public advisories after disclosure |
 | Human review gate | Nothing is submitted without an approved finding and explicit confirmation |
-| Audit log | Hash-chained record of creation, review, scans (with authorization reference), drafts, and submissions |
+| Audit log | Hash-chained, actor-attributed record of creation, review, scans (with authorization reference), drafts, and submissions; anchor checks detect a rewritten chain |
+| Access and safety | API users with viewer/reviewer roles and rate limits, evidence encryption, `init` responsible-use acceptance, and a `stop` kill switch |
 
-Planned: interactive review TUI, plugin SDK, GitLab/Codeberg adapters, release binaries, and a Docker image. See [ROADMAP.md](ROADMAP.md).
+Planned: interactive review TUI, plugin SDK, release binaries, and a Docker image. See [ROADMAP.md](ROADMAP.md).
 
 ## Terminal quick start
 

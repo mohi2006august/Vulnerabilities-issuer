@@ -2,6 +2,7 @@
 //! redaction, validation, deduplication, and human-review queue as manual findings.
 
 pub(crate) mod deps;
+pub(crate) mod sbom;
 pub(crate) mod secrets;
 pub(crate) mod tools;
 pub(crate) mod web;
@@ -9,6 +10,7 @@ pub(crate) mod web;
 use std::{
     io::Read,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use crate::error::{Error, invalid};
@@ -27,6 +29,37 @@ const SKIPPED_DIRS: [&str; 8] = [
     "venv",
     "__pycache__",
 ];
+
+/// The kill-switch file and the time (Unix seconds) this scan started.
+static STOP: OnceLock<(PathBuf, i64)> = OnceLock::new();
+
+/// Makes this process honour `bugraiser stop` requests issued after `started_at`.
+pub(crate) fn arm_stop(stop_file: PathBuf, started_at: i64) {
+    let _ = STOP.set((stop_file, started_at));
+}
+
+/// Records a stop request that every running scan sharing the database sees.
+pub(crate) fn request_stop(stop_file: &Path, now: i64) -> Result<(), Error> {
+    Ok(std::fs::write(stop_file, now.to_string())?)
+}
+
+fn stop_requested(stop_file: &Path, started_at: i64) -> bool {
+    std::fs::read_to_string(stop_file)
+        .ok()
+        .and_then(|text| text.trim().parse::<i64>().ok())
+        .is_some_and(|requested| requested >= started_at)
+}
+
+/// Fails once `bugraiser stop` has been run since this scan started. Scanners call
+/// it between files, requests, and while waiting for external tools.
+pub(crate) fn check_stop() -> Result<(), Error> {
+    match STOP.get() {
+        Some((path, started_at)) if stop_requested(path, *started_at) => {
+            Err(invalid("scan stopped by `bugraiser stop`"))
+        }
+        _ => Ok(()),
+    }
+}
 
 /// Visits regular files under `root` (or `root` itself if it is a file). Symbolic
 /// links are never followed, so a hostile repository cannot point the scan
@@ -51,6 +84,9 @@ pub(crate) fn walk_files(
                 }
             } else if kind.is_file() {
                 files += 1;
+                if files % 256 == 0 {
+                    check_stop()?;
+                }
                 if files > MAX_WALK_FILES {
                     return Err(invalid(
                         "scan stopped after 100000 files; scan a subdirectory",
@@ -118,5 +154,16 @@ mod tests {
         .unwrap();
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(seen, ["src/app.py"]);
+    }
+
+    #[test]
+    fn stop_requests_apply_only_to_scans_started_before_them() {
+        let path = std::env::temp_dir().join(format!("bugraiser-stop-{}", uuid::Uuid::new_v4()));
+        assert!(!stop_requested(&path, 100));
+        request_stop(&path, 99).unwrap();
+        assert!(!stop_requested(&path, 100));
+        request_stop(&path, 100).unwrap();
+        assert!(stop_requested(&path, 100));
+        std::fs::remove_file(path).unwrap();
     }
 }

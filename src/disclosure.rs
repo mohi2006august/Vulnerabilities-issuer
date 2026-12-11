@@ -43,8 +43,44 @@ pub(crate) enum Channel {
     GithubPrivate,
     /// A public GitHub issue (non-security bugs only).
     GithubIssue,
+    /// A confidential GitLab issue, visible only to project members.
+    GitlabConfidential,
+    /// A public GitLab issue (non-security bugs only).
+    GitlabIssue,
+    /// A public Codeberg or other Forgejo issue (non-security bugs only; Forgejo
+    /// has no confidential issues).
+    CodebergIssue,
+    /// A Bugzilla bug; security findings need BUGRAISER_BUGZILLA_SECURITY_GROUP.
+    Bugzilla,
+    /// A Jira issue; security findings need BUGRAISER_JIRA_SECURITY_LEVEL.
+    Jira,
     /// An unsent .eml draft for the user to send from their own mail client.
     Email,
+}
+
+impl Channel {
+    pub(crate) fn is_public(self) -> bool {
+        matches!(
+            self,
+            Self::GithubIssue | Self::GitlabIssue | Self::CodebergIssue
+        )
+    }
+
+    /// The variable naming the instance-specific restriction (Bugzilla security
+    /// group, Jira security level) that keeps a security report private.
+    fn restriction_variable(self) -> Option<&'static str> {
+        match self {
+            Self::Bugzilla => Some("BUGRAISER_BUGZILLA_SECURITY_GROUP"),
+            Self::Jira => Some("BUGRAISER_JIRA_SECURITY_LEVEL"),
+            _ => None,
+        }
+    }
+
+    fn restriction(self) -> Option<String> {
+        std::env::var(self.restriction_variable()?)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+    }
 }
 
 /// Fields of an RFC 9116 security.txt file that routing uses.
@@ -215,11 +251,18 @@ fn contacts_in(text: &str) -> (BTreeSet<String>, BTreeSet<String>) {
 pub(crate) fn discover(
     finding: &Finding,
     repository: Option<(&str, &str)>,
+    gitlab_project: Option<&str>,
     site: Option<&str>,
 ) -> Result<(Vec<Route>, Vec<String>), Error> {
     let agent = http::agent();
     let mut routes = Vec::new();
     let mut notes = Vec::new();
+    if ["osv", "trivy"].contains(&finding.scanner.as_str()) && !finding.references.is_empty() {
+        notes.push(format!(
+            "This matches published advisories ({}). Their maintainers already know: upgrade to a fixed version, or tell the project that depends on the package. Do not file a new report with the package maintainers.",
+            finding.references.join(", ")
+        ));
+    }
     if let Some((owner, name)) = repository {
         if finding.kind == "bug" {
             routes.push(Route {
@@ -241,6 +284,8 @@ pub(crate) fn discover(
                 source: url.clone(),
             }));
             notes.push(format!("Read the full policy before reporting: {url}"));
+        } else {
+            notes.push(format!("No SECURITY.md found for {owner}/{name}."));
         }
         let (status, response) = github_get(
             &agent,
@@ -260,6 +305,40 @@ pub(crate) fn discover(
                 "Could not check GitHub private vulnerability reporting (HTTP {status})."
             )),
         }
+    }
+    if let Some(project) = gitlab_project {
+        let base = forge_url("BUGRAISER_GITLAB_URL", "https://gitlab.com")?;
+        if finding.kind == "bug" {
+            routes.push(Route {
+                channel: "gitlab-issue",
+                destination: project.to_owned(),
+                source: "non-security bugs go to the public issue tracker".to_owned(),
+            });
+        }
+        let url = format!("{base}/{project}/-/raw/HEAD/SECURITY.md");
+        let mut response = agent.get(&url).call()?;
+        if response.status() == 200 {
+            let (emails, platforms) =
+                contacts_in(&http::read_body(&mut response, MAX_SECURITY_MD_BYTES)?);
+            routes.extend(emails.into_iter().map(|email| Route {
+                channel: "email",
+                destination: email,
+                source: url.clone(),
+            }));
+            routes.extend(platforms.into_iter().map(|link| Route {
+                channel: "bug-bounty platform (submit manually)",
+                destination: link,
+                source: url.clone(),
+            }));
+            notes.push(format!("Read the full policy before reporting: {url}"));
+        } else {
+            notes.push(format!("No SECURITY.md found for {project}."));
+        }
+        routes.push(Route {
+            channel: "gitlab-confidential",
+            destination: project.to_owned(),
+            source: "GitLab confidential issues are visible only to project members".to_owned(),
+        });
     }
     if let Some(site) = site {
         let host =
@@ -343,12 +422,25 @@ pub(crate) fn reviewed_report(text: &str) -> Result<String, Error> {
 
 /// Checks a channel is appropriate for the finding before anything is sent.
 pub(crate) fn check_channel(finding: &Finding, channel: Channel) -> Result<(), Error> {
+    check_channel_with(finding, channel, channel.restriction().is_some())
+}
+
+/// `restricted`: the channel's private security group or level is configured.
+fn check_channel_with(finding: &Finding, channel: Channel, restricted: bool) -> Result<(), Error> {
+    if let Some(variable) = channel.restriction_variable()
+        && finding.kind != "bug"
+        && !restricted
+    {
+        return Err(invalid(format!(
+            "set {variable} so this security report is not publicly visible"
+        )));
+    }
     if finding.status != "approved" {
         return Err(invalid("only approved findings can be raised"));
     }
-    if channel == Channel::GithubIssue && finding.kind != "bug" {
+    if channel.is_public() && finding.kind != "bug" {
         return Err(invalid(
-            "security findings must not go to public issues; use github-private or email",
+            "security findings must not go to public issues; use github-private, gitlab-confidential, or email",
         ));
     }
     Ok(())
@@ -421,6 +513,262 @@ pub(crate) fn submit_github_issue(
             .unwrap_or("GitHub created the issue")
             .to_owned()),
         _ => Err(github_error(status, &response)),
+    }
+}
+
+fn forge_url(variable: &str, default: &str) -> Result<String, Error> {
+    let url = std::env::var(variable).unwrap_or_else(|_| default.to_owned());
+    let url = url.trim_end_matches('/');
+    if !url.starts_with("https://") || url.contains(['?', '#', ' ']) {
+        return Err(invalid(format!("{variable} must be an https:// base URL")));
+    }
+    Ok(url.to_owned())
+}
+
+fn forge_token(variable: &str) -> Result<String, Error> {
+    std::env::var(variable)
+        .ok()
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| invalid(format!("set {variable} to a token that can create issues")))
+}
+
+fn created(status: u16, response: &Value, url_key: &str) -> Result<String, Error> {
+    if status == 201 {
+        return Ok(response
+            .get(url_key)
+            .and_then(Value::as_str)
+            .unwrap_or("created")
+            .to_owned());
+    }
+    let message = response
+        .get("message")
+        .or_else(|| response.get("error"))
+        .map(Value::to_string)
+        .unwrap_or_else(|| "no message".to_owned());
+    Err(invalid(format!(
+        "the server returned HTTP {status}: {message}"
+    )))
+}
+
+/// Validates a GitLab project path such as `group/subgroup/project`.
+pub(crate) fn gitlab_project(path: &str) -> Result<&str, Error> {
+    let segments = path.split('/').collect::<Vec<_>>();
+    let valid = (2..=20).contains(&segments.len())
+        && segments.iter().all(|segment| {
+            !segment.is_empty()
+                && *segment != "."
+                && *segment != ".."
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+        });
+    if valid {
+        Ok(path)
+    } else {
+        Err(invalid(
+            "GitLab projects are written as GROUP/PROJECT (subgroups allowed)",
+        ))
+    }
+}
+
+/// Opens a GitLab issue (confidential for security findings) and returns its URL.
+pub(crate) fn submit_gitlab(
+    project: &str,
+    finding: &Finding,
+    report: &str,
+    confidential: bool,
+) -> Result<String, Error> {
+    let base = forge_url("BUGRAISER_GITLAB_URL", "https://gitlab.com")?;
+    let token = forge_token("BUGRAISER_GITLAB_TOKEN")?;
+    let mut response = http::agent()
+        .post(format!(
+            "{base}/api/v4/projects/{}/issues",
+            gitlab_project(project)?.replace('/', "%2F")
+        ))
+        .header("private-token", &token)
+        .header("content-type", "application/json")
+        .send(serde_json::to_vec(&json!({
+            "title": summary(finding),
+            "description": report,
+            "confidential": confidential
+        }))?)?;
+    let status = response.status().as_u16();
+    let body = serde_json::from_str(&http::read_body(&mut response, MAX_GITHUB_BYTES)?)
+        .unwrap_or(Value::Null);
+    created(status, &body, "web_url")
+}
+
+/// Opens a public issue on Codeberg or another Forgejo instance and returns its URL.
+pub(crate) fn submit_forgejo(
+    repository: (&str, &str),
+    finding: &Finding,
+    report: &str,
+) -> Result<String, Error> {
+    let (owner, name) = repository;
+    let base = forge_url("BUGRAISER_FORGEJO_URL", "https://codeberg.org")?;
+    let token = forge_token("BUGRAISER_FORGEJO_TOKEN")?;
+    let mut response = http::agent()
+        .post(format!("{base}/api/v1/repos/{owner}/{name}/issues"))
+        .header("authorization", format!("token {token}"))
+        .header("content-type", "application/json")
+        .send(serde_json::to_vec(
+            &json!({ "title": summary(finding), "body": report }),
+        )?)?;
+    let status = response.status().as_u16();
+    let body = serde_json::from_str(&http::read_body(&mut response, MAX_GITHUB_BYTES)?)
+        .unwrap_or(Value::Null);
+    created(status, &body, "html_url")
+}
+
+/// Validates a Bugzilla destination written as `PRODUCT/COMPONENT`.
+pub(crate) fn bugzilla_destination(destination: &str) -> Result<(&str, &str), Error> {
+    destination
+        .split_once('/')
+        .filter(|(product, component)| {
+            [product, component].iter().all(|part| {
+                !part.trim().is_empty() && part.len() <= 128 && !part.chars().any(char::is_control)
+            })
+        })
+        .ok_or_else(|| invalid("Bugzilla destinations are written as PRODUCT/COMPONENT"))
+}
+
+/// Validates a Jira project key such as `SEC`.
+pub(crate) fn jira_project(key: &str) -> Result<&str, Error> {
+    let valid = key.len() <= 32
+        && key.starts_with(|first: char| first.is_ascii_uppercase())
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_');
+    if valid {
+        Ok(key)
+    } else {
+        Err(invalid("Jira destinations are project keys such as SEC"))
+    }
+}
+
+/// Files a bug through the Bugzilla 5 REST API and returns its URL. Security
+/// findings are placed in the configured security group.
+pub(crate) fn submit_bugzilla(
+    destination: &str,
+    finding: &Finding,
+    report: &str,
+) -> Result<String, Error> {
+    let (product, component) = bugzilla_destination(destination)?;
+    let base = forge_url("BUGRAISER_BUGZILLA_URL", "")?;
+    let key = forge_token("BUGRAISER_BUGZILLA_API_KEY")?;
+    let version =
+        std::env::var("BUGRAISER_BUGZILLA_VERSION").unwrap_or_else(|_| "unspecified".to_owned());
+    let mut body = json!({
+        "product": product,
+        "component": component,
+        "version": version,
+        "summary": summary(finding),
+        "description": report,
+        "op_sys": "All",
+        "platform": "All"
+    });
+    if finding.kind != "bug" {
+        let group = Channel::Bugzilla
+            .restriction()
+            .ok_or_else(|| invalid("set BUGRAISER_BUGZILLA_SECURITY_GROUP"))?;
+        body["groups"] = json!([group]);
+    }
+    let mut response = http::agent()
+        .post(format!("{base}/rest/bug"))
+        .header("x-bugzilla-api-key", &key)
+        .header("content-type", "application/json")
+        .send(serde_json::to_vec(&body)?)?;
+    let status = response.status().as_u16();
+    let body = serde_json::from_str(&http::read_body(&mut response, MAX_GITHUB_BYTES)?)
+        .unwrap_or(Value::Null);
+    // Bugzilla answers a created bug with 200 and its numeric ID.
+    match body
+        .get("id")
+        .and_then(Value::as_u64)
+        .filter(|_| status == 200)
+    {
+        Some(id) => Ok(format!("{base}/show_bug.cgi?id={id}")),
+        None => created(status, &body, "id"),
+    }
+}
+
+/// Opens a Jira issue through REST API v2 and returns its URL. With
+/// BUGRAISER_JIRA_EMAIL set the token is a Jira Cloud API token (basic auth);
+/// otherwise it is a Data Center personal access token (bearer). Security findings
+/// get the configured security level.
+pub(crate) fn submit_jira(project: &str, finding: &Finding, report: &str) -> Result<String, Error> {
+    let project = jira_project(project)?;
+    let base = forge_url("BUGRAISER_JIRA_URL", "")?;
+    let token = forge_token("BUGRAISER_JIRA_TOKEN")?;
+    let authorization = match std::env::var("BUGRAISER_JIRA_EMAIL") {
+        Ok(email) if !email.is_empty() => {
+            format!("Basic {}", base64(format!("{email}:{token}").as_bytes()))
+        }
+        _ => format!("Bearer {token}"),
+    };
+    let issue_type =
+        std::env::var("BUGRAISER_JIRA_ISSUE_TYPE").unwrap_or_else(|_| "Bug".to_owned());
+    let mut fields = json!({
+        "project": { "key": project },
+        "summary": summary(finding),
+        "description": report,
+        "issuetype": { "name": issue_type }
+    });
+    if finding.kind != "bug" {
+        let level = Channel::Jira
+            .restriction()
+            .ok_or_else(|| invalid("set BUGRAISER_JIRA_SECURITY_LEVEL"))?;
+        fields["security"] = json!({ "name": level });
+    }
+    let mut response = http::agent()
+        .post(format!("{base}/rest/api/2/issue"))
+        .header("authorization", &authorization)
+        .header("content-type", "application/json")
+        .send(serde_json::to_vec(&json!({ "fields": fields }))?)?;
+    let status = response.status().as_u16();
+    let body = serde_json::from_str(&http::read_body(&mut response, MAX_GITHUB_BYTES)?)
+        .unwrap_or(Value::Null);
+    let key = created(status, &body, "key")?;
+    Ok(format!("{base}/browse/{key}"))
+}
+
+/// Standard base64 with padding, for HTTP basic authentication.
+fn base64(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    input
+        .chunks(3)
+        .flat_map(|chunk| {
+            let bytes = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
+            let group = u32::from(bytes[0]) << 16 | u32::from(bytes[1]) << 8 | u32::from(bytes[2]);
+            (0..4).map(move |index| {
+                if index <= chunk.len() {
+                    char::from(ALPHABET[(group >> (18 - 6 * index) & 63) as usize])
+                } else {
+                    '='
+                }
+            })
+        })
+        .collect()
+}
+
+/// A public advisory may be drafted once the issue is fixed or disclosed, or once
+/// the disclosure deadline has passed without a fix.
+pub(crate) fn advisory_allowed(
+    status: &str,
+    submitted_at: Option<i64>,
+    now: i64,
+) -> Result<(), Error> {
+    let deadline_passed = submitted_at.is_some_and(|at| deadlines(at, status).1 <= now);
+    match status {
+        "fixed" | "disclosed" => Ok(()),
+        "submitted" | "acknowledged" if deadline_passed => Ok(()),
+        _ => Err(invalid(
+            "public advisories wait until the finding is fixed, disclosed, or past its 90-day disclosure deadline",
+        )),
     }
 }
 
@@ -629,6 +977,55 @@ mod tests {
         assert!(draft.ends_with("line1\r\nline2\r\n"));
         assert!(email_draft("a@example.com\r\nBcc: x@y.z", &finding, "x").is_err());
         assert!(email_draft("a@example.com,b@example.com", &finding, "x").is_err());
+    }
+
+    #[test]
+    fn public_channels_and_advisories_are_gated() {
+        let bug = finding("approved", "bug");
+        let vulnerability = finding("approved", "vulnerability");
+        for channel in [Channel::GitlabIssue, Channel::CodebergIssue] {
+            assert!(check_channel(&vulnerability, channel).is_err());
+            assert!(check_channel(&bug, channel).is_ok());
+        }
+        assert!(check_channel(&vulnerability, Channel::GitlabConfidential).is_ok());
+        let day = 86_400;
+        assert!(advisory_allowed("fixed", None, 0).is_ok());
+        assert!(advisory_allowed("submitted", Some(0), 89 * day).is_err());
+        assert!(advisory_allowed("acknowledged", Some(0), 90 * day).is_ok());
+        assert!(advisory_allowed("approved", Some(0), 400 * day).is_err());
+        assert!(gitlab_project("group/sub/project").is_ok());
+        assert!(gitlab_project("project").is_err());
+        assert!(gitlab_project("group/../x").is_err());
+        assert!(created(422, &json!({"message": "bad"}), "web_url").is_err());
+        assert_eq!(
+            created(201, &json!({"web_url": "u"}), "web_url").unwrap(),
+            "u"
+        );
+    }
+
+    #[test]
+    fn bugzilla_and_jira_keep_security_reports_restricted() {
+        let vulnerability = finding("approved", "vulnerability");
+        let bug = finding("approved", "bug");
+        for channel in [Channel::Bugzilla, Channel::Jira] {
+            assert!(check_channel_with(&vulnerability, channel, false).is_err());
+            assert!(check_channel_with(&vulnerability, channel, true).is_ok());
+            assert!(check_channel_with(&bug, channel, false).is_ok());
+        }
+        assert_eq!(
+            bugzilla_destination("Firefox/Security").unwrap(),
+            ("Firefox", "Security")
+        );
+        assert!(bugzilla_destination("Firefox").is_err());
+        assert!(bugzilla_destination("Fire\nfox/x").is_err());
+        assert_eq!(jira_project("SEC_2").unwrap(), "SEC_2");
+        for bad in ["sec", "2SEC", "SEC-1", ""] {
+            assert!(jira_project(bad).is_err());
+        }
+        assert_eq!(base64(b"Man"), "TWFu");
+        assert_eq!(base64(b"Ma"), "TWE=");
+        assert_eq!(base64(b"M"), "TQ==");
+        assert_eq!(base64(b"a@b.c:tok"), "YUBiLmM6dG9r");
     }
 
     #[test]

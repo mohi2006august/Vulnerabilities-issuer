@@ -60,11 +60,15 @@ Use a generated token and keep it private. The server listens on `127.0.0.1:3000
 cargo run -- scan repo .\project                 # lockfiles vs OSV, plus committed secrets
 cargo run -- scan repo .\project --tool semgrep --tool trivy --tool gitleaks
 cargo run -- scan repo .\project --offline       # no package names leave the machine
-cargo run -- scan host                           # installed pip, global npm, and cargo packages
+cargo run -- scan host                           # pip, global npm, cargo, and Linux system packages
+cargo run -- scan sbom .\bom.cdx.json             # CycloneDX or SPDX JSON
+cargo run -- sbom export .\project --output .\bom.cdx.json
+cargo run -- init --accept-responsible-use        # required once before website scans
 cargo run -- scan site https://example.com --authorization .\authorization.toml
+cargo run -- stop                                 # from another terminal: abort running scans
 ```
 
-Supported lockfiles: `Cargo.lock`, `package-lock.json`, `requirements.txt` (`==` pins), `poetry.lock`, `Pipfile.lock`, `go.mod`, `Gemfile.lock`, and `composer.lock`. External tools are used only when installed and requested; Trivy 0.69.4–0.69.6 (a compromised release) is refused. Website scans send a handful of ordinary GET requests one second apart, check every request and redirect against the authorization file, honour robots.txt for file probes, and never store response bodies. Repeated scans skip findings that are already stored; `--min-confidence` drops low-confidence results (paths such as `tests/` and `vendor/` halve confidence).
+Supported lockfiles: `Cargo.lock`, `package-lock.json`, `requirements.txt` (`==` pins), `poetry.lock`, `Pipfile.lock`, `go.mod`, `Gemfile.lock`, and `composer.lock`. External tools are used only when installed and requested; Trivy 0.69.4–0.69.6 (a compromised release) is refused. Website scans first check the TLS certificate (untrusted, expiring within 30 days, or no TLS 1.3), then send a handful of ordinary GET requests one second apart, check every connection and redirect against the authorization file, honour robots.txt for file probes, and never store response bodies. `--active` also sends one request per query parameter of the given URL with a harmless marker and reports parameters reflected unescaped (possible XSS); it runs only if the authorization file sets `allow_active = true`. System packages are checked on Debian, Ubuntu, Alpine, AlmaLinux, and Rocky Linux; OSV has no data for winget or Homebrew. Repeated scans skip findings that are already stored; `--min-confidence` drops low-confidence results (paths such as `tests/` and `vendor/` halve confidence).
 
 ## Triage
 
@@ -88,10 +92,14 @@ cargo run -- disclosure raise FINDING_ID --channel github-private --repository o
 cargo run -- disclosure status
 ```
 
-`raise` refuses unapproved findings, drafts with unfilled sections, and security findings on the public-issue channel. The `email` channel writes an unsent `.eml` file for your mail client; after sending it, run `findings mark FINDING_ID submitted`. Record later progress with `findings mark FINDING_ID acknowledged|fixed|disclosed`. GitHub submission needs `BUGRAISER_GITHUB_TOKEN`.
+`raise` refuses unapproved findings, drafts with unfilled sections, and security findings on the public-issue channel. The `email` channel writes an unsent `.eml` file for your mail client; after sending it, run `findings mark FINDING_ID submitted`. Record later progress with `findings mark FINDING_ID acknowledged|fixed|disclosed`. GitHub submission needs `BUGRAISER_GITHUB_TOKEN`; GitLab and Codeberg channels need the tokens listed in [CONFIGURATION.md](CONFIGURATION.md). Once a finding is fixed, disclosed, or past its 90-day deadline, `disclosure advisory FINDING_ID --output advisory.md` drafts a public advisory with the disclosure timeline. For published dependency advisories, `disclosure route` reminds you not to re-report them to the package maintainers.
 
 ## Evidence retention
 
-Text evidence attachments are available through `findings evidence`; each file is limited to 256 KiB and each finding to 2 MiB total. Attachments are redacted on ingestion and stored in the local SQLite database. `findings evidence purge` deletes a finding's evidence and `findings evidence expire --older-than-days 90` deletes old evidence (schedule it with cron or Task Scheduler). Deleted content is overwritten in the database file. Attachments are not encrypted separately from the database.
+Text evidence attachments are available through `findings evidence`; each file is limited to 256 KiB and each finding to 2 MiB total. Attachments are redacted on ingestion and stored in the local SQLite database. `findings evidence purge` deletes a finding's evidence and `findings evidence expire --older-than-days 90` deletes old evidence (schedule it with cron or Task Scheduler). Deleted content is overwritten in the database file. Set `BUGRAISER_EVIDENCE_KEY` (generate one with `findings evidence new-key`) to encrypt new attachments with AES-256-GCM; keep the key safe, because encrypted evidence cannot be exported without it.
+
+## Audit log
+
+`audit verify` recomputes the hash chain. Run `audit head` now and then and store the printed hash somewhere else (a ticket, a notes app); `audit verify --expected HASH` later proves the chain was not rewritten since.
 
 To bring findings from an existing scanner into the review queue, see [IMPORT_EXPORT.md](IMPORT_EXPORT.md) for JSON and SARIF import commands.
