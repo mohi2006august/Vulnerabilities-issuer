@@ -1,6 +1,6 @@
 # Getting Started
 
-BugRaiser is pre-alpha. The current Rust program provides terminal commands to add, list, and review findings, plus a loopback-only API. It does not scan targets or submit reports yet.
+BugRaiser is pre-alpha. The Rust program scans repositories, authorized websites, and installed packages; stores findings for human review; and, after approval, routes and sends reviewed reports. It also provides a loopback-only API.
 
 ## Requirements
 
@@ -54,6 +54,44 @@ cargo run -- serve
 
 Use a generated token and keep it private. The server listens on `127.0.0.1:3000` by default. Set `BUGRAISER_PORT` to change the port. See [API.md](API.md) for authenticated requests and available routes.
 
-Scanning, vulnerability lookups, interactive review, and report submission are planned but not implemented. Text evidence attachments are available through `findings evidence`; each file is limited to 256 KiB and each finding to 2 MiB total. Attachments are redacted on ingestion, stored in the local SQLite database, and can be manually purged. They are not encrypted separately or automatically expired.
+## Scan
+
+```powershell
+cargo run -- scan repo .\project                 # lockfiles vs OSV, plus committed secrets
+cargo run -- scan repo .\project --tool semgrep --tool trivy --tool gitleaks
+cargo run -- scan repo .\project --offline       # no package names leave the machine
+cargo run -- scan host                           # installed pip, global npm, and cargo packages
+cargo run -- scan site https://example.com --authorization .\authorization.toml
+```
+
+Supported lockfiles: `Cargo.lock`, `package-lock.json`, `requirements.txt` (`==` pins), `poetry.lock`, `Pipfile.lock`, `go.mod`, `Gemfile.lock`, and `composer.lock`. External tools are used only when installed and requested; Trivy 0.69.4–0.69.6 (a compromised release) is refused. Website scans send a handful of ordinary GET requests one second apart, check every request and redirect against the authorization file, honour robots.txt for file probes, and never store response bodies. Repeated scans skip findings that are already stored; `--min-confidence` drops low-confidence results (paths such as `tests/` and `vendor/` halve confidence).
+
+## Triage
+
+```powershell
+cargo run -- findings show FINDING_ID
+cargo run -- findings verify FINDING_ID           # re-run the check; records verified or not-reproduced
+cargo run -- intel lookup CVE-2021-23337          # CVSS, EPSS, and CISA KEV context
+cargo run -- intel duplicates                     # findings that look like the same issue
+cargo run -- findings review FINDING_ID approved
+```
+
+## Report
+
+```powershell
+cargo run -- disclosure route FINDING_ID --repository owner/repo --site example.com
+cargo run -- disclosure duplicates FINDING_ID --repository owner/repo
+cargo run -- findings report FINDING_ID security --output .\report.md
+# Complete every bracketed section of report.md, then preview and send:
+cargo run -- disclosure raise FINDING_ID --channel github-private --repository owner/repo --report .\report.md
+cargo run -- disclosure raise FINDING_ID --channel github-private --repository owner/repo --report .\report.md --confirm
+cargo run -- disclosure status
+```
+
+`raise` refuses unapproved findings, drafts with unfilled sections, and security findings on the public-issue channel. The `email` channel writes an unsent `.eml` file for your mail client; after sending it, run `findings mark FINDING_ID submitted`. Record later progress with `findings mark FINDING_ID acknowledged|fixed|disclosed`. GitHub submission needs `BUGRAISER_GITHUB_TOKEN`.
+
+## Evidence retention
+
+Text evidence attachments are available through `findings evidence`; each file is limited to 256 KiB and each finding to 2 MiB total. Attachments are redacted on ingestion and stored in the local SQLite database. `findings evidence purge` deletes a finding's evidence and `findings evidence expire --older-than-days 90` deletes old evidence (schedule it with cron or Task Scheduler). Deleted content is overwritten in the database file. Attachments are not encrypted separately from the database.
 
 To bring findings from an existing scanner into the review queue, see [IMPORT_EXPORT.md](IMPORT_EXPORT.md) for JSON and SARIF import commands.

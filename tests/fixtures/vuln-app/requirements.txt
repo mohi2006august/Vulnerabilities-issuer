@@ -1,0 +1,2 @@
+# Scanner test input only. Never install these pins; they have known advisories.
+Jinja2==2.10

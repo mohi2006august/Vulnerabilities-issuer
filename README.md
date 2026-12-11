@@ -14,17 +14,20 @@ An open-source tool that helps you **find, verify, and responsibly report** vuln
 
 Finding a bug is easy. Reporting it well is hard: you need to check for duplicates, find the right contact, avoid leaking the issue publicly, and write a clear, reproducible report. BugRaiser automates the tedious parts and keeps a human in control.
 
-## Core features (planned)
+## Core features
 
 | Area | What it does |
 |---|---|
-| Scanners | Pluggable modules: dependency audit (OSV, NVD, GHSA), static analysis (Semgrep, CodeQL SARIF import), web header/TLS/config checks |
-| Verification | Confidence scoring, reproduction steps, false-positive filtering |
-| Deduplication | Searches existing issues, advisories, and CVEs before anything is drafted |
-| Report builder | Generates reports from templates (severity via CVSS 4.0, impact, PoC, suggested fix) |
-| Disclosure router | Finds `SECURITY.md`, `security.txt`, GitHub Private Vulnerability Reporting, or vendor program |
-| Human review gate | Nothing is submitted without explicit approval |
-| Audit log | Records what was scanned, when, and under which authorization |
+| Scanners | Lockfile dependency audit against OSV, committed-secret patterns, Semgrep/Trivy/gitleaks wrappers, passive website checks, installed pip/npm/cargo packages |
+| Verification | Confidence scores, re-running the original check (`findings verify`), filtering with `--min-confidence` |
+| Deduplication | Fingerprints skip repeated findings; alias grouping (CVE/GHSA); searches the target repository's advisories and issues |
+| Severity and intelligence | CVSS 3.x/4.0 scoring, OSV advisory lookup with EPSS and CISA KEV context |
+| Report builder | Markdown drafts from templates; sending requires a completed draft and `--confirm` |
+| Disclosure router | Finds `SECURITY.md`, `security.txt`, and GitHub Private Vulnerability Reporting; submits to GitHub or writes an unsent email |
+| Human review gate | Nothing is submitted without an approved finding and explicit confirmation |
+| Audit log | Hash-chained record of creation, review, scans (with authorization reference), drafts, and submissions |
+
+Planned: interactive review TUI, plugin SDK, GitLab/Codeberg adapters, release binaries, and a Docker image. See [ROADMAP.md](ROADMAP.md).
 
 ## Terminal quick start
 
@@ -33,12 +36,16 @@ cargo run -- --help
 cargo run -- findings add --title "Example issue" --target ./project --scanner manual --severity high
 cargo run -- findings list
 cargo run -- findings review YOUR_FINDING_ID approved
+cargo run -- scan repo ./project --tool semgrep
+cargo run -- intel duplicates
+cargo run -- disclosure route YOUR_FINDING_ID --repository owner/repo
 cargo run -- authorization check authorization.toml https://example.com
+cargo run -- scan site https://example.com --authorization authorization.toml
 export BUGRAISER_API_TOKEN="$(openssl rand -hex 32)"
 cargo run -- serve
 ```
 
-Replace `YOUR_FINDING_ID` with the ID printed by `findings add`. The CLI and local API share `bugraiser.db` by default. Set `BUGRAISER_DATABASE` or `storage.path` in `bugraiser.toml` to use another SQLite file. The authorization checker validates dates and host scope, but network scanners are not implemented. JSON and SARIF findings can be imported and exported, and local report drafts can be generated; imports always return to `needs-review` and drafts are never sent. See [docs/IMPORT_EXPORT.md](docs/IMPORT_EXPORT.md). Target scanning and report submission are not implemented yet.
+Replace `YOUR_FINDING_ID` with the ID printed by `findings add`. The CLI and local API share `bugraiser.db` by default. Set `BUGRAISER_DATABASE` or `storage.path` in `bugraiser.toml` to use another SQLite file. Every scan result, import, and manual finding starts as `needs-review`. Website scans refuse to send any request outside a valid authorization file. Reports are sent only for approved findings, only from a completed draft, and only with `--confirm`. See [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) for the full workflow and [docs/IMPORT_EXPORT.md](docs/IMPORT_EXPORT.md) for JSON and SARIF interchange.
 
 ## Documentation
 
@@ -55,7 +62,6 @@ Replace `YOUR_FINDING_ID` with the ID printed by `findings add`. The CLI and loc
 | [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Supported TOML settings and CLI reference |
 | [docs/IMPORT_EXPORT.md](docs/IMPORT_EXPORT.md) | JSON and SARIF findings interchange |
 | [templates/](templates/) | Built-in private security and public bug report drafts |
-| [docs/IMPORT_EXPORT.md](docs/IMPORT_EXPORT.md) | JSON and SARIF findings interchange |
 | [docs/FAQ.md](docs/FAQ.md) | Common questions |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to contribute |
 | [AGENTS.md](AGENTS.md) | Minimal-code rules for contributors and AI assistants |
@@ -67,7 +73,7 @@ Replace `YOUR_FINDING_ID` with the ID printed by `findings add`. The CLI and loc
 
 ## Backend API (early development)
 
-The initial Rust backend provides a loopback-only API and SQLite store for findings. Start it with `cargo run -- serve`; see [docs/API.md](docs/API.md) for routes and configuration. Findings require an explicit review decision, and the API does not submit reports.
+The initial Rust backend provides a loopback-only API and SQLite store for findings. Start it with `cargo run -- serve`; see [docs/API.md](docs/API.md) for routes and configuration. Findings require an explicit review decision. Scans and submissions are CLI-only; the API does not submit reports.
 
 ## Ground rules (summary)
 
