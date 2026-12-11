@@ -33,20 +33,20 @@ Dates are targets, not promises. Start from the safest, highest-value pieces.
 - [x] Email adapter (unsent `.eml` drafts the user sends; no SMTP) and website report template
 
 ## Milestone 3: Installed software (weeks 15–18)
-- [ ] `scan host`: package manager inventory (pip, global npm, and cargo done; dpkg, rpm, brew, winget pending)
-- [ ] SBOM import/export (CycloneDX, SPDX)
+- [x] `scan host`: pip, global npm, cargo, dpkg, apk, and rpm (Debian, Ubuntu, Alpine, AlmaLinux, Rocky); OSV has no winget or Homebrew data
+- [x] SBOM import (CycloneDX, SPDX JSON) and export (CycloneDX 1.5)
 - [ ] Vendor contact discovery and routing (repository and website routing done; package-registry and CNA contacts pending)
 
 ## Milestone 4: Ecosystem (weeks 19–26)
 - [ ] Plugin SDK and registry
-- [ ] GitLab, Codeberg, Bugzilla, Jira adapters
+- [x] GitLab, Codeberg, Bugzilla, Jira adapters
 - [ ] HackerOne / Bugcrowd integration (draft only)
 - [ ] Release automation (cargo-dist): signed binaries, checksums, crates.io publish
 - [ ] GitHub Action and Docker image
 - [ ] Fuzz targets (cargo-fuzz) for every parser of untrusted input
-- [ ] Optional `web-active` scanner with strict opt-in
+- [x] Optional `web-active` reflection probe with strict opt-in
 - [x] Follow-up tracker and deadline reminders (`disclosure status`)
-- [ ] Public advisory generator
+- [x] Public advisory generator
 
 ## Milestone 5: Hardening and 1.0
 - [ ] Third-party security review of the safety layer
@@ -65,8 +65,8 @@ Dates are targets, not promises. Start from the safest, highest-value pieces.
 ## Additional gaps identified
 
 - [x] API authentication for the loopback server (single bearer token)
-- [ ] Multi-user authorization and role/scope checks.
-- [ ] Evidence storage with size limits, secret redaction, access controls, and retention/purge behavior (bounded text attachments, redaction, export, purge, age-based expiry, and secure deletion are implemented; encryption and access controls beyond local filesystem permissions remain).
+- [x] Multi-user authorization: API users with viewer/reviewer roles and rate limits
+- [ ] Evidence storage with size limits, secret redaction, access controls, and retention/purge behavior (bounded text attachments, redaction, export, purge, age-based expiry, secure deletion, and AES-256-GCM encryption are implemented; access controls beyond local filesystem permissions remain).
 - [x] Schema migrations (`PRAGMA user_version`) and the extended finding model (kind, details, references, CVSS, confidence, fingerprint)
 - [x] Disclosure lifecycle statuses: submitted, acknowledged, fixed, disclosed
 - [x] Tamper-evident (hash-chained) audit log with `audit verify`

@@ -40,17 +40,17 @@ pub(crate) const LOCKFILES: [&str; 8] = [
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Package {
-    pub(crate) ecosystem: &'static str,
+    pub(crate) ecosystem: String,
     pub(crate) name: String,
     pub(crate) version: String,
 }
 
 impl Package {
-    fn new(ecosystem: &'static str, name: &str, version: &str) -> Option<Self> {
+    pub(crate) fn new(ecosystem: &str, name: &str, version: &str) -> Option<Self> {
         let (name, version) = (name.trim(), version.trim());
         (!name.is_empty() && !version.is_empty() && name.len() <= 512 && version.len() <= 128).then(
             || Self {
-                ecosystem,
+                ecosystem: ecosystem.to_owned(),
                 name: name.to_owned(),
                 version: version.to_owned(),
             },
@@ -63,17 +63,45 @@ impl Package {
     }
 
     pub(crate) fn from_component(component: &str) -> Option<Self> {
-        let (ecosystem, rest) = component.split_once(':')?;
-        let (name, version) = rest.rsplit_once('@')?;
-        let ecosystem = LOCKFILE_ECOSYSTEMS
+        let (ecosystem_and_name, version) = component.rsplit_once('@')?;
+        let (ecosystem, name) = LANGUAGE_ECOSYSTEMS
             .iter()
-            .chain(&["PyPI", "npm", "crates.io"])
-            .find(|known| **known == ecosystem)?;
+            .find_map(|ecosystem| {
+                let name = ecosystem_and_name
+                    .strip_prefix(ecosystem)?
+                    .strip_prefix(':')?;
+                Some((*ecosystem, name))
+            })
+            .or_else(|| {
+                // Distribution ecosystems contain colons ("Ubuntu:22.04:LTS"); their
+                // package names do not.
+                let (ecosystem, name) = ecosystem_and_name.rsplit_once(':')?;
+                DISTRO_ECOSYSTEMS
+                    .iter()
+                    .any(|prefix| ecosystem.starts_with(prefix))
+                    .then_some((ecosystem, name))
+            })?;
         Self::new(ecosystem, name, version)
     }
 }
 
-const LOCKFILE_ECOSYSTEMS: [&str; 6] = ["crates.io", "npm", "PyPI", "Go", "RubyGems", "Packagist"];
+pub(crate) const LANGUAGE_ECOSYSTEMS: [&str; 8] = [
+    "crates.io",
+    "npm",
+    "PyPI",
+    "Go",
+    "RubyGems",
+    "Packagist",
+    "NuGet",
+    "Maven",
+];
+const DISTRO_ECOSYSTEMS: [&str; 5] = [
+    "Debian:",
+    "Ubuntu:",
+    "Alpine:",
+    "AlmaLinux:",
+    "Rocky Linux:",
+];
 
 /// Parses one supported lockfile. Unknown file names yield no packages.
 pub(crate) fn parse_lockfile(file_name: &str, contents: &str) -> Result<Vec<Package>, Error> {
@@ -272,12 +300,14 @@ pub(crate) fn inventory(root: &Path) -> Result<Vec<(PathBuf, Vec<Package>)>, Err
     Ok(found)
 }
 
-/// Lists packages installed for the current user through pip, npm, and cargo.
-/// Managers that are not installed are skipped.
-pub(crate) fn installed_packages() -> Vec<Source> {
+/// Lists packages installed through pip, npm (global), cargo, and the Linux
+/// distribution's package manager (Debian, Ubuntu, Alpine, AlmaLinux, Rocky).
+/// Managers that are not installed are skipped; notes explain what was not covered.
+pub(crate) fn installed_packages() -> (Vec<Source>, Vec<String>) {
     let timeout = Duration::from_secs(120);
     let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
     let mut sources = Vec::new();
+    let mut notes = Vec::new();
     if let Ok(output) =
         super::tools::run("python", &["-m", "pip", "list", "--format=json"], timeout)
         && let Ok(Value::Array(entries)) = serde_json::from_str(&output)
@@ -311,7 +341,124 @@ pub(crate) fn installed_packages() -> Vec<Source> {
             .collect();
         sources.push(Source::installed("cargo install", packages));
     }
-    sources
+    let os_release = std::fs::read_to_string("/etc/os-release")
+        .or_else(|_| std::fs::read_to_string("/usr/lib/os-release"));
+    match os_release.as_deref().map(distro_ecosystem) {
+        Ok(Some(ecosystem)) => {
+            let system = if ecosystem.starts_with("Alpine:") {
+                std::fs::read_to_string("/lib/apk/db/installed")
+                    .ok()
+                    .map(|installed| ("apk", apk_packages(&ecosystem, &installed)))
+            } else if ecosystem.starts_with("Debian:") || ecosystem.starts_with("Ubuntu:") {
+                super::tools::run(
+                    "dpkg-query",
+                    &["-W", "-f", "${db:Status-Abbrev}\\t${source:Package}\\t${source:Version}\\n"],
+                    timeout,
+                )
+                .ok()
+                .map(|output| ("dpkg", dpkg_packages(&ecosystem, &output)))
+            } else {
+                super::tools::run("rpm", &["-qa", "--qf", "%{NAME}\\t%{EPOCH}\\t%{VERSION}-%{RELEASE}\\n"], timeout)
+                    .ok()
+                    .map(|output| ("rpm", rpm_packages(&ecosystem, &output)))
+            };
+            match system {
+                Some((manager, packages)) => sources.push(Source::installed(manager, packages)),
+                None => notes.push(format!("Could not list {ecosystem} system packages.")),
+            }
+        }
+        Ok(None) => notes.push(
+            "This Linux distribution has no OSV ecosystem BugRaiser supports; system packages were not checked.".to_owned(),
+        ),
+        // Windows and macOS: winget and Homebrew have no OSV ecosystem.
+        Err(_) => notes.push(
+            "System packages were not checked: OSV covers Linux distribution packages only (not winget or Homebrew).".to_owned(),
+        ),
+    }
+    (sources, notes)
+}
+
+/// The OSV ecosystem for a Linux distribution, from its os-release file.
+pub(crate) fn distro_ecosystem(os_release: &str) -> Option<String> {
+    let field = |key: &str| {
+        os_release.lines().find_map(|line| {
+            Some(
+                line.strip_prefix(key)?
+                    .strip_prefix('=')?
+                    .trim()
+                    .trim_matches('"')
+                    .to_owned(),
+            )
+        })
+    };
+    let version_id = field("VERSION_ID")?;
+    let major = version_id.split('.').next()?.to_owned();
+    match field("ID")?.as_str() {
+        "debian" => Some(format!("Debian:{major}")),
+        "ubuntu" => Some(format!(
+            "Ubuntu:{version_id}{}",
+            if field("VERSION").is_some_and(|version| version.contains("LTS")) {
+                ":LTS"
+            } else {
+                ""
+            }
+        )),
+        "alpine" => Some(format!(
+            "Alpine:v{}",
+            version_id.split('.').take(2).collect::<Vec<_>>().join(".")
+        )),
+        "almalinux" => Some(format!("AlmaLinux:{major}")),
+        "rocky" => Some(format!("Rocky Linux:{major}")),
+        _ => None,
+    }
+}
+
+/// Installed packages from `dpkg-query`, keyed by source package as Debian and
+/// Ubuntu advisories are.
+pub(crate) fn dpkg_packages(ecosystem: &str, output: &str) -> Vec<Package> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let (status, name, version) = (fields.next()?, fields.next()?, fields.next()?);
+            Package::new(ecosystem, name, version).filter(|_| status.starts_with("ii"))
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// Installed packages from Alpine's database, keyed by origin (source) package.
+pub(crate) fn apk_packages(ecosystem: &str, installed: &str) -> Vec<Package> {
+    installed
+        .split("\n\n")
+        .filter_map(|record| {
+            let field = |key: &str| record.lines().find_map(|line| line.strip_prefix(key));
+            Package::new(
+                ecosystem,
+                field("o:").or_else(|| field("P:"))?,
+                field("V:")?,
+            )
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// Installed packages from `rpm -qa`, with the epoch OSV needs for RPM version order.
+pub(crate) fn rpm_packages(ecosystem: &str, output: &str) -> Vec<Package> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let (name, epoch, version) = (fields.next()?, fields.next()?, fields.next()?);
+            let version = match epoch {
+                "(none)" | "0" => version.to_owned(),
+                epoch => format!("{epoch}:{version}"),
+            };
+            Package::new(ecosystem, name, &version).filter(|_| name != "gpg-pubkey")
+        })
+        .collect()
 }
 
 /// Packages from one lockfile or package manager. `target` is stored on findings;
@@ -630,6 +777,62 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         );
 
         assert!(parse_lockfile("Cargo.lock", "not = [valid").is_err());
+    }
+
+    #[test]
+    fn maps_distributions_to_osv_ecosystems() {
+        let ubuntu = "NAME=\"Ubuntu\"\nVERSION=\"22.04.4 LTS (Jammy Jellyfish)\"\nID=ubuntu\nID_LIKE=debian\nVERSION_ID=\"22.04\"\n";
+        assert_eq!(
+            distro_ecosystem(ubuntu).as_deref(),
+            Some("Ubuntu:22.04:LTS")
+        );
+        assert_eq!(
+            distro_ecosystem("ID=debian\nVERSION_ID=\"12\"\n").as_deref(),
+            Some("Debian:12")
+        );
+        assert_eq!(
+            distro_ecosystem("ID=alpine\nVERSION_ID=3.19.1\n").as_deref(),
+            Some("Alpine:v3.19")
+        );
+        assert_eq!(
+            distro_ecosystem("ID=\"rocky\"\nVERSION_ID=\"9.3\"\n").as_deref(),
+            Some("Rocky Linux:9")
+        );
+        assert_eq!(
+            distro_ecosystem("ID=almalinux\nVERSION_ID=9.4\n").as_deref(),
+            Some("AlmaLinux:9")
+        );
+        assert_eq!(distro_ecosystem("ID=arch\nVERSION_ID=rolling\n"), None);
+    }
+
+    #[test]
+    fn parses_system_package_inventories() {
+        let dpkg =
+            "ii \topenssl\t3.0.11-1~deb12u2\nii \topenssl\t3.0.11-1~deb12u2\nrc \told\t1.0\n";
+        assert_eq!(
+            names(&dpkg_packages("Debian:12", dpkg)),
+            ["Debian:12:openssl@3.0.11-1~deb12u2"]
+        );
+        let apk = "P:libcrypto3\nV:3.1.4-r5\no:openssl\n\nP:musl\nV:1.2.4-r2\n\n";
+        assert_eq!(
+            names(&apk_packages("Alpine:v3.19", apk)),
+            [
+                "Alpine:v3.19:musl@1.2.4-r2",
+                "Alpine:v3.19:openssl@3.1.4-r5"
+            ]
+        );
+        let rpm = "openssl-libs\t1\t3.0.7-16.el9\nbash\t(none)\t5.1.8-6.el9\ngpg-pubkey\t(none)\tabc-def\n";
+        assert_eq!(
+            names(&rpm_packages("AlmaLinux:9", rpm)),
+            [
+                "AlmaLinux:9:openssl-libs@1:3.0.7-16.el9",
+                "AlmaLinux:9:bash@5.1.8-6.el9"
+            ]
+        );
+        let ubuntu = Package::new("Ubuntu:22.04:LTS", "openssl", "3.0.2-0ubuntu1.10").unwrap();
+        assert_eq!(Package::from_component(&ubuntu.component()), Some(ubuntu));
+        let rpm = Package::new("Rocky Linux:9", "openssl-libs", "1:3.0.7-16.el9").unwrap();
+        assert_eq!(Package::from_component(&rpm.component()), Some(rpm));
     }
 
     #[test]

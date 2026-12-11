@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod crypto;
 mod disclosure;
 mod error;
 mod http;
@@ -15,7 +16,7 @@ use std::{
 };
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{Path, Query, Request, State},
     http::{HeaderMap, StatusCode, header::AUTHORIZATION},
     middleware::{self, Next},
@@ -41,6 +42,8 @@ const MAX_DETAILS_CHARS: usize = 16_000;
 const MAX_REFERENCES: usize = 50;
 const MAX_REPORT_BYTES: u64 = 1024 * 1024;
 const MAX_STORE_BATCH: usize = 5_000;
+const API_REQUESTS_PER_MINUTE: u32 = 120;
+const MAX_SBOM_BYTES: u64 = 32 * 1024 * 1024;
 const FINDING_KINDS: [&str; 3] = ["vulnerability", "hardening", "bug"];
 const FINDING_COLUMNS: &str = "id, title, target, scanner, component, severity, status, created_at, kind, details, refs, cvss_vector, cvss_score, confidence, fingerprint";
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
@@ -56,6 +59,20 @@ const API_PAGE_SIZE: u32 = 100;
 struct AppState {
     connection: Arc<Mutex<Connection>>,
     api_token: Option<Arc<str>>,
+    /// Who audit entries are attributed to: the OS user for the CLI, the API user
+    /// for API requests.
+    actor: Arc<str>,
+    /// Seals new evidence and opens sealed evidence; from `BUGRAISER_EVIDENCE_KEY`.
+    evidence_key: Option<Arc<aws_lc_rs::aead::LessSafeKey>>,
+    rate_limits: Arc<Mutex<std::collections::HashMap<String, (std::time::Instant, u32)>>>,
+}
+
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
+enum Role {
+    /// Read findings and audit trails.
+    Viewer,
+    /// Also add findings and record review decisions.
+    Reviewer,
 }
 
 /// A finding before storage. Optional fields are filled by scanners or imports;
@@ -93,6 +110,14 @@ struct AppConfig {
     version: Option<u32>,
     storage: StorageConfig,
     api: ApiConfig,
+    safety: SafetyConfig,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct SafetyConfig {
+    /// Set by `bugraiser init`; website scans require it.
+    responsible_use_accepted: Option<toml::value::Datetime>,
 }
 
 #[derive(Default, Deserialize)]
@@ -117,6 +142,9 @@ struct AuthorizationFile {
     valid_from: toml::value::Datetime,
     valid_until: toml::value::Datetime,
     evidence: String,
+    /// Permits `scan site --active` probes; passive checks never need it.
+    #[serde(default)]
+    allow_active: bool,
     scope: AuthorizationScope,
 }
 
@@ -143,7 +171,27 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Write a configuration file after accepting the responsible-use rules.
+    Init {
+        #[arg(long)]
+        accept_responsible_use: bool,
+        /// Write ./bugraiser.toml instead of the user configuration file.
+        #[arg(long)]
+        project: bool,
+    },
     Serve,
+    /// Abort every running scan that uses this database.
+    Stop,
+    /// API users and their roles.
+    Users {
+        #[command(subcommand)]
+        command: UserCommand,
+    },
+    /// Software bills of materials.
+    Sbom {
+        #[command(subcommand)]
+        command: SbomCommand,
+    },
     Authorization {
         #[command(subcommand)]
         command: AuthorizationCommand,
@@ -179,6 +227,30 @@ enum AuthorizationCommand {
 }
 
 #[derive(Subcommand)]
+enum UserCommand {
+    /// Create an API user and print their token once.
+    Add {
+        name: String,
+        #[arg(long, value_enum)]
+        role: Role,
+    },
+    List,
+    Revoke {
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum SbomCommand {
+    /// Write a CycloneDX 1.5 JSON SBOM of the lockfiles under PATH.
+    Export {
+        path: PathBuf,
+        #[arg(long, value_name = "PATH")]
+        output: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
 enum ScanCommand {
     /// Lockfiles (OSV), committed secrets, and optional external tools.
     Repo {
@@ -200,11 +272,22 @@ enum ScanCommand {
         url: String,
         #[arg(long, value_name = "PATH")]
         authorization: PathBuf,
+        /// Also probe query parameters for unescaped reflection. Requires
+        /// `allow_active = true` in the authorization file.
+        #[arg(long)]
+        active: bool,
         #[arg(long, default_value_t = 0.0)]
         min_confidence: f64,
     },
-    /// Packages installed through pip, npm (global), and cargo, checked against OSV.
+    /// Installed packages (pip, global npm, cargo, and Debian, Ubuntu, Alpine,
+    /// AlmaLinux, or Rocky system packages) checked against OSV.
     Host {
+        #[arg(long, default_value_t = 0.0)]
+        min_confidence: f64,
+    },
+    /// Packages listed in a CycloneDX or SPDX JSON SBOM, checked against OSV.
+    Sbom {
+        path: PathBuf,
         #[arg(long, default_value_t = 0.0)]
         min_confidence: f64,
     },
@@ -225,8 +308,16 @@ enum DisclosureCommand {
         id: String,
         #[arg(long, value_name = "OWNER/REPOSITORY")]
         repository: Option<String>,
+        #[arg(long, value_name = "GROUP/PROJECT")]
+        gitlab_project: Option<String>,
         #[arg(long, value_name = "URL")]
         site: Option<String>,
+    },
+    /// Draft a public advisory once the finding is fixed, disclosed, or past its deadline.
+    Advisory {
+        id: String,
+        #[arg(long, value_name = "PATH")]
+        output: PathBuf,
     },
     /// Search the repository's advisories and issues for existing reports.
     Duplicates {
@@ -242,7 +333,9 @@ enum DisclosureCommand {
         /// The reviewed report, usually a completed `findings report` draft.
         #[arg(long, value_name = "PATH")]
         report: PathBuf,
-        #[arg(long, value_name = "OWNER/REPOSITORY")]
+        /// OWNER/REPOSITORY; GROUP/PROJECT for GitLab; PRODUCT/COMPONENT for
+        /// Bugzilla; a project key for Jira.
+        #[arg(long, value_name = "REPOSITORY")]
         repository: Option<String>,
         /// Recipient for the email channel.
         #[arg(long)]
@@ -260,7 +353,13 @@ enum DisclosureCommand {
 #[derive(Subcommand)]
 enum AuditCommand {
     /// Recompute the audit hash chain and report the first altered entry.
-    Verify,
+    Verify {
+        /// A head hash recorded earlier with `audit head`; it must still be in the chain.
+        #[arg(long, value_name = "HASH")]
+        expected: Option<String>,
+    },
+    /// Print the latest hash, to record outside the database as an anchor.
+    Head,
 }
 
 #[derive(Subcommand)]
@@ -365,6 +464,8 @@ enum EvidenceCommand {
         #[arg(long)]
         older_than_days: u32,
     },
+    /// Print a new random key for BUGRAISER_EVIDENCE_KEY.
+    NewKey,
 }
 
 #[derive(Clone, ValueEnum)]
@@ -392,6 +493,9 @@ enum ReportTemplate {
     Security,
     Bug,
     Website,
+    /// Only through `disclosure advisory`, which checks the disclosure gate.
+    #[value(skip)]
+    Advisory,
 }
 
 #[derive(Clone, ValueEnum)]
@@ -432,11 +536,48 @@ struct Finding {
     fingerprint: Option<String>,
 }
 
+/// Result of recomputing the audit hash chain.
+#[derive(Debug, PartialEq)]
+enum AuditCheck {
+    Intact {
+        entries: usize,
+        head: String,
+    },
+    /// The first entry whose hash does not match.
+    Altered(i64),
+    /// The chain is consistent but no longer contains the anchor recorded earlier,
+    /// so it was rewritten.
+    AnchorMissing,
+}
+
+/// The evidence encryption key, if `BUGRAISER_EVIDENCE_KEY` is set.
+fn evidence_key() -> Result<Option<aws_lc_rs::aead::LessSafeKey>, ApiError> {
+    env::var("BUGRAISER_EVIDENCE_KEY")
+        .ok()
+        .filter(|key| !key.is_empty())
+        .map(|key| crypto::parse_key(&key))
+        .transpose()
+        .map_err(|_| {
+            ApiError(
+                StatusCode::BAD_REQUEST,
+                "BUGRAISER_EVIDENCE_KEY must be 64 hexadecimal characters",
+            )
+        })
+}
+
+struct ApiUser {
+    name: String,
+    role: String,
+    created_at: i64,
+    revoked_at: Option<i64>,
+}
+
 #[derive(Serialize)]
 struct AuditEntry {
     action: String,
     detail: Option<String>,
     created_at: i64,
+    actor: Option<String>,
 }
 
 #[derive(Debug)]
@@ -460,20 +601,26 @@ fn storage_error<E>(_: E) -> ApiError {
     ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage unavailable")
 }
 
+/// Entries written before actors were recorded hash without the actor, so older
+/// chains still verify.
 fn audit_hash(
     previous: &str,
     finding_id: &str,
     action: &str,
     created_at: i64,
     detail: Option<&str>,
+    actor: Option<&str>,
 ) -> String {
-    intel::fingerprint(&[
+    let created_at = created_at.to_string();
+    let mut parts = vec![
         previous,
         finding_id,
         action,
-        &created_at.to_string(),
+        &created_at,
         detail.unwrap_or_default(),
-    ])
+    ];
+    parts.extend(actor);
+    intel::fingerprint(&parts)
 }
 
 /// Appends an audit entry chained to the previous one by SHA-256, so editing or
@@ -481,6 +628,7 @@ fn audit_hash(
 /// transaction.
 fn append_audit(
     connection: &Connection,
+    actor: &str,
     finding_id: &str,
     action: &str,
     detail: Option<&str>,
@@ -496,10 +644,17 @@ fn append_audit(
         .optional()?
         .flatten()
         .unwrap_or_default();
-    let hash = audit_hash(&previous, finding_id, action, created_at, detail.as_deref());
+    let hash = audit_hash(
+        &previous,
+        finding_id,
+        action,
+        created_at,
+        detail.as_deref(),
+        Some(actor),
+    );
     connection.execute(
-        "INSERT INTO audit_log (finding_id, action, created_at, detail, hash) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![finding_id, action, created_at, detail, hash],
+        "INSERT INTO audit_log (finding_id, action, created_at, detail, hash, actor) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![finding_id, action, created_at, detail, hash, actor],
     )?;
     Ok(())
 }
@@ -509,9 +664,29 @@ fn append_audit(
 /// are upgraded in place.
 fn migrate(connection: &mut Connection) -> rusqlite::Result<()> {
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version >= 1 {
-        return Ok(());
+    if version < 1 {
+        migrate_to_v1(connection)?;
     }
+    if version < 2 {
+        // API users for role checks, and the actor of each audit entry.
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute_batch(
+            "CREATE TABLE api_users (
+                 name TEXT PRIMARY KEY,
+                 role TEXT NOT NULL,
+                 token_hash TEXT NOT NULL UNIQUE,
+                 created_at INTEGER NOT NULL,
+                 revoked_at INTEGER
+             );
+             ALTER TABLE audit_log ADD COLUMN actor TEXT;
+             PRAGMA user_version = 2;",
+        )?;
+        transaction.commit()?;
+    }
+    Ok(())
+}
+
+fn migrate_to_v1(connection: &mut Connection) -> rusqlite::Result<()> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     transaction.execute_batch(
         "ALTER TABLE findings ADD COLUMN kind TEXT NOT NULL DEFAULT 'vulnerability';
@@ -557,7 +732,7 @@ fn migrate(connection: &mut Connection) -> rusqlite::Result<()> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut previous = String::new();
     for (id, finding_id, action, created_at) in entries {
-        previous = audit_hash(&previous, &finding_id, &action, created_at, None);
+        previous = audit_hash(&previous, &finding_id, &action, created_at, None, None);
         transaction.execute(
             "UPDATE audit_log SET hash = ?1 WHERE id = ?2",
             params![previous, id],
@@ -687,9 +862,15 @@ impl AppState {
              );",
         )?;
         migrate(&mut connection)?;
+        let user = env::var("USERNAME")
+            .or_else(|_| env::var("USER"))
+            .unwrap_or_default();
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
             api_token: None,
+            actor: Arc::from(format!("cli:{user}").trim_end_matches(':')),
+            evidence_key: None,
+            rate_limits: Arc::default(),
         })
     }
 
@@ -702,6 +883,115 @@ impl AppState {
     fn with_api_token(mut self, token: Arc<str>) -> Self {
         self.api_token = Some(token);
         self
+    }
+
+    fn with_actor(&self, actor: &str) -> Self {
+        Self {
+            actor: Arc::from(actor),
+            ..self.clone()
+        }
+    }
+
+    /// Counts a request against the actor's per-minute budget.
+    fn within_rate_limit(&self, actor: &str) -> bool {
+        let Ok(mut limits) = self.rate_limits.lock() else {
+            return false;
+        };
+        let now = std::time::Instant::now();
+        let window = limits.entry(actor.to_owned()).or_insert((now, 0));
+        if now.duration_since(window.0) >= std::time::Duration::from_secs(60) {
+            *window = (now, 0);
+        }
+        window.1 += 1;
+        window.1 <= API_REQUESTS_PER_MINUTE
+    }
+
+    /// Creates an API user and returns their token. Only its SHA-256 is stored.
+    fn add_user(&self, name: &str, role: Role) -> Result<String, Box<dyn std::error::Error>> {
+        if name.is_empty()
+            || name.len() > 64
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.@".contains(&byte))
+        {
+            return Err(std::io::Error::other(
+                "user names are 1-64 letters, digits, '-', '_', '.', or '@'",
+            )
+            .into());
+        }
+        let token = crypto::random_hex(32)?;
+        let role = if role == Role::Reviewer {
+            "reviewer"
+        } else {
+            "viewer"
+        };
+        let mut connection = self.connection()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_error)?;
+        let inserted = transaction
+            .execute(
+                "INSERT OR IGNORE INTO api_users (name, role, token_hash, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![name, role, intel::fingerprint(&[&token]), now_unix()],
+            )
+            .map_err(storage_error)?;
+        if inserted == 0 {
+            return Err(std::io::Error::other("a user with that name already exists").into());
+        }
+        transaction.commit().map_err(storage_error)?;
+        Ok(token)
+    }
+
+    fn list_users(&self) -> Result<Vec<ApiUser>, ApiError> {
+        let connection = self.connection()?;
+        let mut statement = connection
+            .prepare("SELECT name, role, created_at, revoked_at FROM api_users ORDER BY name")
+            .map_err(storage_error)?;
+        statement
+            .query_map([], |row| {
+                Ok(ApiUser {
+                    name: row.get(0)?,
+                    role: row.get(1)?,
+                    created_at: row.get(2)?,
+                    revoked_at: row.get(3)?,
+                })
+            })
+            .map_err(storage_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(storage_error)
+    }
+
+    fn revoke_user(&self, name: &str) -> Result<bool, ApiError> {
+        Ok(self
+            .connection()?
+            .execute(
+                "UPDATE api_users SET revoked_at = ?1 WHERE name = ?2 AND revoked_at IS NULL",
+                params![now_unix(), name],
+            )
+            .map_err(storage_error)?
+            == 1)
+    }
+
+    /// The name and role of the active user holding `token`.
+    fn user_for_token(&self, token: &str) -> Result<Option<(String, Role)>, ApiError> {
+        self.connection()?
+            .query_row(
+                "SELECT name, role FROM api_users WHERE token_hash = ?1 AND revoked_at IS NULL",
+                [intel::fingerprint(&[token])],
+                |row| {
+                    let role: String = row.get(1)?;
+                    Ok((
+                        row.get(0)?,
+                        if role == "reviewer" {
+                            Role::Reviewer
+                        } else {
+                            Role::Viewer
+                        },
+                    ))
+                },
+            )
+            .optional()
+            .map_err(storage_error)
     }
 
     fn add_finding(&self, input: NewFinding) -> Result<Finding, ApiError> {
@@ -750,8 +1040,14 @@ impl AppState {
                     Some(note) => format!("scanner {}; {note}", finding.scanner),
                     None => format!("scanner {}", finding.scanner),
                 };
-                append_audit(&transaction, &finding.id, "created", Some(&detail))
-                    .map_err(storage_error)?;
+                append_audit(
+                    &transaction,
+                    &self.actor,
+                    &finding.id,
+                    "created",
+                    Some(&detail),
+                )
+                .map_err(storage_error)?;
                 stored.push(finding);
             }
         }
@@ -852,7 +1148,7 @@ impl AppState {
                 params![to, id],
             )
             .map_err(storage_error)?;
-        append_audit(&transaction, id, to, detail).map_err(storage_error)?;
+        append_audit(&transaction, &self.actor, id, to, detail).map_err(storage_error)?;
         let finding = transaction
             .query_row(
                 &format!("SELECT {FINDING_COLUMNS} FROM findings WHERE id = ?1"),
@@ -870,7 +1166,8 @@ impl AppState {
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage_error)?;
-        append_audit(&transaction, finding_id, action, detail).map_err(storage_error)?;
+        append_audit(&transaction, &self.actor, finding_id, action, detail)
+            .map_err(storage_error)?;
         transaction.commit().map_err(storage_error)
     }
 
@@ -895,6 +1192,7 @@ impl AppState {
             .map_err(storage_error)?;
         append_audit(
             &transaction,
+            &self.actor,
             &finding.id,
             action,
             Some(&format!("confidence {confidence:.2}")),
@@ -906,7 +1204,7 @@ impl AppState {
     fn audit_trail(&self, finding_id: &str) -> Result<Vec<AuditEntry>, ApiError> {
         let connection = self.connection()?;
         let mut statement = connection
-            .prepare("SELECT action, detail, created_at FROM audit_log WHERE finding_id = ?1 ORDER BY id")
+            .prepare("SELECT action, detail, created_at, actor FROM audit_log WHERE finding_id = ?1 ORDER BY id")
             .map_err(storage_error)?;
         statement
             .query_map([finding_id], |row| {
@@ -914,6 +1212,7 @@ impl AppState {
                     action: row.get(0)?,
                     detail: row.get(1)?,
                     created_at: row.get(2)?,
+                    actor: row.get(3)?,
                 })
             })
             .map_err(storage_error)?
@@ -923,31 +1222,41 @@ impl AppState {
 
     /// Recomputes the audit hash chain. Returns the number of entries checked, or
     /// the ID of the first entry whose hash does not match.
-    fn verify_audit(&self) -> Result<Result<usize, i64>, ApiError> {
+    fn verify_audit(&self, anchor: Option<&str>) -> Result<AuditCheck, ApiError> {
         let connection = self.connection()?;
         let mut statement = connection
-            .prepare("SELECT id, finding_id, action, created_at, detail, hash FROM audit_log ORDER BY id")
+            .prepare("SELECT id, finding_id, action, created_at, detail, hash, actor FROM audit_log ORDER BY id")
             .map_err(storage_error)?;
         let mut rows = statement.query([]).map_err(storage_error)?;
-        let (mut previous, mut checked) = (String::new(), 0);
+        let (mut previous, mut entries, mut anchor_seen) = (String::new(), 0, anchor.is_none());
         while let Some(row) = rows.next().map_err(storage_error)? {
             let id: i64 = row.get(0).map_err(storage_error)?;
             let detail: Option<String> = row.get(4).map_err(storage_error)?;
             let stored: Option<String> = row.get(5).map_err(storage_error)?;
+            let actor: Option<String> = row.get(6).map_err(storage_error)?;
             let expected = audit_hash(
                 &previous,
                 &row.get::<_, String>(1).map_err(storage_error)?,
                 &row.get::<_, String>(2).map_err(storage_error)?,
                 row.get(3).map_err(storage_error)?,
                 detail.as_deref(),
+                actor.as_deref(),
             );
             if stored.as_deref() != Some(expected.as_str()) {
-                return Ok(Err(id));
+                return Ok(AuditCheck::Altered(id));
             }
+            anchor_seen |= anchor == Some(expected.as_str());
             previous = expected;
-            checked += 1;
+            entries += 1;
         }
-        Ok(Ok(checked))
+        Ok(if anchor_seen {
+            AuditCheck::Intact {
+                entries,
+                head: previous,
+            }
+        } else {
+            AuditCheck::AnchorMissing
+        })
     }
 
     /// Findings in disclosure with the time they were first submitted.
@@ -974,6 +1283,8 @@ impl AppState {
             .map_err(storage_error)
     }
 
+    /// Stores redacted evidence, sealed with AES-256-GCM when
+    /// `BUGRAISER_EVIDENCE_KEY` is set.
     fn add_evidence(&self, finding_id: &str, contents: &str) -> Result<String, ApiError> {
         let contents = redact(contents);
         if contents.is_empty() || contents.len() > MAX_EVIDENCE_BYTES {
@@ -1010,14 +1321,26 @@ impl AppState {
             ));
         }
         let id = Uuid::new_v4().to_string();
+        let stored = match &self.evidence_key {
+            Some(key) => rusqlite::types::Value::Blob(
+                crypto::seal(key, finding_id, contents.as_bytes()).map_err(storage_error)?,
+            ),
+            None => rusqlite::types::Value::Text(contents),
+        };
         transaction
             .execute(
                 "INSERT INTO evidence (id, finding_id, contents, created_at) VALUES (?1, ?2, ?3, ?4)",
-                params![id, finding_id, contents, now_unix()],
+                params![id, finding_id, stored, now_unix()],
             )
             .map_err(storage_error)?;
-        append_audit(&transaction, finding_id, "evidence-added", Some(&id))
-            .map_err(storage_error)?;
+        append_audit(
+            &transaction,
+            &self.actor,
+            finding_id,
+            "evidence-added",
+            Some(&id),
+        )
+        .map_err(storage_error)?;
         transaction.commit().map_err(storage_error)?;
         Ok(id)
     }
@@ -1046,6 +1369,7 @@ impl AppState {
             .map_err(storage_error)?;
         append_audit(
             &transaction,
+            &self.actor,
             finding_id,
             "evidence-purged",
             Some(&format!("{count} records")),
@@ -1075,6 +1399,7 @@ impl AppState {
         for (finding_id, records) in affected {
             append_audit(
                 &transaction,
+                &self.actor,
                 &finding_id,
                 "evidence-expired",
                 Some(&format!("{records} records older than {days} days")),
@@ -1086,15 +1411,33 @@ impl AppState {
     }
 
     fn export_evidence(&self, evidence_id: &str) -> Result<String, ApiError> {
-        self.connection()?
+        let (finding_id, contents): (String, rusqlite::types::Value) = self
+            .connection()?
             .query_row(
-                "SELECT contents FROM evidence WHERE id = ?1",
+                "SELECT finding_id, contents FROM evidence WHERE id = ?1",
                 [evidence_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(storage_error)?
-            .ok_or(ApiError(StatusCode::NOT_FOUND, "evidence not found"))
+            .ok_or(ApiError(StatusCode::NOT_FOUND, "evidence not found"))?;
+        match contents {
+            rusqlite::types::Value::Text(text) => Ok(text),
+            rusqlite::types::Value::Blob(sealed) if crypto::is_sealed(&sealed) => {
+                let key = self.evidence_key.as_deref().ok_or(ApiError(
+                    StatusCode::BAD_REQUEST,
+                    "this evidence is encrypted; set BUGRAISER_EVIDENCE_KEY",
+                ))?;
+                let plaintext = crypto::open(key, &finding_id, &sealed).map_err(|_| {
+                    ApiError(
+                        StatusCode::BAD_REQUEST,
+                        "evidence could not be decrypted: wrong key or altered data",
+                    )
+                })?;
+                String::from_utf8(plaintext).map_err(storage_error)
+            }
+            _ => Err(storage_error(())),
+        }
     }
 }
 
@@ -1292,6 +1635,7 @@ fn render_report(finding: &Finding, template: &ReportTemplate) -> String {
         ReportTemplate::Security => include_str!("../templates/private-security.md"),
         ReportTemplate::Bug => include_str!("../templates/public-bug.md"),
         ReportTemplate::Website => include_str!("../templates/website-report.md"),
+        ReportTemplate::Advisory => include_str!("../templates/public-advisory.md"),
     };
     let replacements = [
         ("{{title}}", markdown_inline(&finding.title)),
@@ -1585,7 +1929,7 @@ async fn health() -> Json<serde_json::Value> {
 }
 
 async fn list_findings(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Query(query): Query<FindingsQuery>,
 ) -> Result<Json<Vec<Finding>>, ApiError> {
     let limit = query.limit.unwrap_or(50);
@@ -1599,7 +1943,7 @@ async fn list_findings(
 }
 
 async fn create_finding(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Json(input): Json<NewFinding>,
 ) -> Result<(StatusCode, Json<Finding>), ApiError> {
     let finding = state.add_finding(input)?;
@@ -1607,7 +1951,7 @@ async fn create_finding(
 }
 
 async fn decide_finding(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Path(id): Path<String>,
     Json(input): Json<ReviewDecision>,
 ) -> Result<Json<Finding>, ApiError> {
@@ -1615,7 +1959,7 @@ async fn decide_finding(
 }
 
 async fn get_finding(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let finding = state.get_finding(&id)?;
@@ -1634,21 +1978,50 @@ fn api_token_matches(headers: &HeaderMap, expected: &str) -> bool {
     constant_time_eq(provided.as_bytes(), expected.as_bytes())
 }
 
+/// Authenticates the bearer token (the operator's `BUGRAISER_API_TOKEN` or an API
+/// user's token), enforces the user's role and rate limit, and gives handlers a
+/// state that attributes audit entries to that user.
 async fn require_api_token(
     State(state): State<AppState>,
     headers: HeaderMap,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
-    if state
-        .api_token
-        .as_deref()
-        .is_some_and(|expected| api_token_matches(&headers, expected))
-    {
-        next.run(request).await
-    } else {
-        ApiError(StatusCode::UNAUTHORIZED, "unauthorized").into_response()
+    let provided = headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    let identity = match provided {
+        None => None,
+        Some(_)
+            if state
+                .api_token
+                .as_deref()
+                .is_some_and(|expected| api_token_matches(&headers, expected)) =>
+        {
+            Some(("operator".to_owned(), Role::Reviewer))
+        }
+        Some(token) => match state.user_for_token(token) {
+            Ok(identity) => identity,
+            Err(error) => return error.into_response(),
+        },
+    };
+    let Some((name, role)) = identity else {
+        return ApiError(StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    };
+    if request.method() != axum::http::Method::GET && role == Role::Viewer {
+        return ApiError(StatusCode::FORBIDDEN, "viewers can only read").into_response();
     }
+    if !state.within_rate_limit(&name) {
+        return ApiError(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded").into_response();
+    }
+    let (method, path) = (request.method().clone(), request.uri().path().to_owned());
+    request
+        .extensions_mut()
+        .insert(state.with_actor(&format!("api:{name}")));
+    let response = next.run(request).await;
+    tracing::info!(%method, path, user = name, status = response.status().as_u16(), "API request");
+    response
 }
 
 #[tokio::main]
@@ -1663,15 +2036,88 @@ async fn main() -> std::process::ExitCode {
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    // Diagnostics go to stderr, controlled by RUST_LOG (for example bugraiser=debug).
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .init();
     let cli = Cli::parse();
+    if let Command::Init {
+        accept_responsible_use,
+        project,
+    } = cli.command
+    {
+        return init(cli.config, accept_responsible_use, project);
+    }
     let config = load_config(cli.config)?;
     let database_path = env::var("BUGRAISER_DATABASE")
         .ok()
         .or(config.storage.path)
         .unwrap_or_else(|| "bugraiser.db".to_owned());
     let database_path = expand_home(&database_path)?;
-    let state = AppState::open(&database_path)?;
+    let stop_file = PathBuf::from(format!("{database_path}.stop"));
+    if let Command::Stop = cli.command {
+        scan::request_stop(&stop_file, now_unix())?;
+        println!("Stop requested. Scans using this database abort at their next check.");
+        return Ok(());
+    }
+    scan::arm_stop(stop_file, now_unix());
+    let responsible_use_accepted = config.safety.responsible_use_accepted.is_some();
+    let mut state = AppState::open(&database_path)?;
+    state.evidence_key = evidence_key()?.map(Arc::new);
     match cli.command {
+        Command::Init { .. } | Command::Stop => {}
+        Command::Users { command } => match command {
+            UserCommand::Add { name, role } => {
+                let token = state.add_user(&name, role)?;
+                println!(
+                    "Created API user {}. Their token is shown only once:\n{token}",
+                    terminal_text(&name)
+                );
+            }
+            UserCommand::List => {
+                for ApiUser {
+                    name,
+                    role,
+                    created_at,
+                    revoked_at,
+                } in state.list_users()?
+                {
+                    println!(
+                        "{} | {} | created {}{}",
+                        terminal_text(&name),
+                        terminal_text(&role),
+                        date_time(created_at),
+                        revoked_at
+                            .map_or_else(String::new, |at| format!(" | revoked {}", date_time(at)))
+                    );
+                }
+            }
+            UserCommand::Revoke { name } => {
+                if !state.revoke_user(&name)? {
+                    return Err(std::io::Error::other("no active API user with that name").into());
+                }
+                println!("Revoked {}.", terminal_text(&name));
+            }
+        },
+        Command::Sbom {
+            command: SbomCommand::Export { path, output },
+        } => {
+            let packages = scan::dependency_sources(&path)?
+                .into_iter()
+                .flat_map(|source| source.packages)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            let document = scan::sbom::cyclonedx(&packages, &Utc::now().to_rfc3339());
+            write_new_file(&output, &serde_json::to_vec_pretty(&document)?)?;
+            println!(
+                "Wrote a CycloneDX SBOM with {} components to {}.",
+                document["components"].as_array().map_or(0, Vec::len),
+                terminal_text(&output.display().to_string())
+            );
+        }
         Command::Serve => serve(state, config.api.port).await?,
         Command::Authorization { command } => match command {
             AuthorizationCommand::Check { path, target } => {
@@ -1754,9 +2200,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 println!("Audit trail:");
                 for entry in state.audit_trail(&id)? {
                     println!(
-                        "  {} {} {}",
+                        "  {} {} [{}] {}",
                         date_time(entry.created_at),
                         terminal_text(&entry.action),
+                        terminal_text(entry.actor.as_deref().unwrap_or("-")),
                         terminal_text(entry.detail.as_deref().unwrap_or_default())
                     );
                 }
@@ -1903,9 +2350,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let count = state.expire_evidence(older_than_days)?;
                     println!("Deleted {count} evidence records older than {older_than_days} days.");
                 }
+                EvidenceCommand::NewKey => {
+                    println!("{}", crypto::random_hex(32)?);
+                    println!(
+                        "Set this as BUGRAISER_EVIDENCE_KEY to encrypt new evidence. Keep it safe: encrypted evidence cannot be exported without it."
+                    );
+                }
             },
         },
-        Command::Scan { command } => run_scan(&state, command)?,
+        Command::Scan { command } => run_scan(&state, command, responsible_use_accepted)?,
         Command::Intel { command } => match command {
             IntelCommand::Lookup { id } => {
                 for line in intel::lookup(&id)? {
@@ -1933,17 +2386,35 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         },
         Command::Disclosure { command } => run_disclosure(&state, command)?,
-        Command::Audit { command } => match command {
-            AuditCommand::Verify => match state.verify_audit()? {
-                Ok(count) => println!("Audit chain intact: {count} entries verified."),
-                Err(id) => {
+        Command::Audit { command } => {
+            let expected = match &command {
+                AuditCommand::Verify { expected } => expected.as_deref(),
+                AuditCommand::Head => None,
+            };
+            match (state.verify_audit(expected)?, command) {
+                (AuditCheck::Intact { entries, head }, AuditCommand::Verify { .. }) => {
+                    println!("Audit chain intact: {entries} entries verified. Head: {head}");
+                }
+                (AuditCheck::Intact { entries, head }, AuditCommand::Head) => {
+                    println!("{head}");
+                    println!(
+                        "({entries} entries. Record this hash outside the database, then check it later with `audit verify --expected`.)"
+                    );
+                }
+                (AuditCheck::Altered(id), _) => {
                     return Err(std::io::Error::other(format!(
                         "audit entry {id} or an earlier entry was altered or deleted"
                     ))
                     .into());
                 }
-            },
-        },
+                (AuditCheck::AnchorMissing, _) => {
+                    return Err(std::io::Error::other(
+                        "the recorded hash is no longer in the audit chain, so the chain was rewritten",
+                    )
+                    .into());
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -2015,7 +2486,11 @@ fn store_scan(
     Ok(())
 }
 
-fn run_scan(state: &AppState, command: ScanCommand) -> Result<(), Box<dyn std::error::Error>> {
+fn run_scan(
+    state: &AppState,
+    command: ScanCommand,
+    responsible_use_accepted: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     match command {
         ScanCommand::Repo {
             path,
@@ -2071,23 +2546,50 @@ fn run_scan(state: &AppState, command: ScanCommand) -> Result<(), Box<dyn std::e
         ScanCommand::Site {
             url,
             authorization,
+            active,
             min_confidence,
         } => {
+            if !responsible_use_accepted {
+                return Err(std::io::Error::other(
+                    "run `bugraiser init --accept-responsible-use` before scanning websites",
+                )
+                .into());
+            }
             let authorization_file = load_authorization(&authorization)?;
-            let findings = scan::web::scan(&authorization_file, &url, Utc::now().date_naive())?;
+            let findings =
+                scan::web::scan(&authorization_file, &url, Utc::now().date_naive(), active)?;
             let note = format!("authorization {}", authorization.display());
             store_scan(state, findings, min_confidence, &note)?;
         }
         ScanCommand::Host { min_confidence } => {
-            let sources = deps::installed_packages();
+            let (sources, notes) = deps::installed_packages();
             for source in &sources {
                 println!("{}: {} packages.", source.target, source.packages.len());
             }
-            if sources.is_empty() {
-                println!("No supported package managers (pip, npm, cargo) were found.");
-                return Ok(());
+            for note in notes {
+                println!("Note: {note}");
             }
-            store_scan(state, deps::scan(&sources)?, min_confidence, "host scan")?;
+            if !sources.is_empty() {
+                store_scan(state, deps::scan(&sources)?, min_confidence, "host scan")?;
+            }
+        }
+        ScanCommand::Sbom {
+            path,
+            min_confidence,
+        } => {
+            let packages = scan::sbom::packages(&read_limited_file(
+                &path,
+                MAX_SBOM_BYTES,
+                "SBOM exceeds 32 MiB",
+            )?)?;
+            println!("The SBOM lists {} packages OSV can check.", packages.len());
+            let target = path.display().to_string();
+            let source = deps::Source {
+                location: target.clone(),
+                target,
+                packages,
+            };
+            store_scan(state, deps::scan(&[source])?, min_confidence, "SBOM scan")?;
         }
     }
     Ok(())
@@ -2117,10 +2619,15 @@ fn verify_finding(
             let path = authorization.ok_or_else(|| {
                 std::io::Error::other("website findings need --authorization to re-check")
             })?;
+            let active = finding
+                .component
+                .as_deref()
+                .is_some_and(|component| component.starts_with("reflected-input:"));
             scan::web::scan(
                 &load_authorization(path)?,
                 &finding.target,
                 Utc::now().date_naive(),
+                active,
             )?
         }
         _ => {
@@ -2144,6 +2651,7 @@ fn run_disclosure(
         DisclosureCommand::Route {
             id,
             repository,
+            gitlab_project,
             site,
         } => {
             let finding = state.get_finding(&id)?;
@@ -2152,10 +2660,18 @@ fn run_disclosure(
                 .map(parse_repository)
                 .transpose()
                 .map_err(std::io::Error::other)?;
-            if repository.is_none() && site.is_none() {
-                return Err(std::io::Error::other("give --repository, --site, or both").into());
+            let gitlab_project = gitlab_project
+                .as_deref()
+                .map(disclosure::gitlab_project)
+                .transpose()?;
+            if repository.is_none() && gitlab_project.is_none() && site.is_none() {
+                return Err(std::io::Error::other(
+                    "give --repository, --gitlab-project, --site, or a combination",
+                )
+                .into());
             }
-            let (routes, notes) = disclosure::discover(&finding, repository, site.as_deref())?;
+            let (routes, notes) =
+                disclosure::discover(&finding, repository, gitlab_project, site.as_deref())?;
             println!("Reporting channels, in disclosure-policy order:");
             for (index, route) in routes.iter().enumerate() {
                 println!(
@@ -2208,21 +2724,28 @@ fn run_disclosure(
                 "report exceeds 1 MiB",
             )?)?;
             let report = redact(&report);
-            let repository = repository
-                .as_deref()
-                .map(parse_repository)
-                .transpose()
-                .map_err(std::io::Error::other)?;
+            let repository = || {
+                repository.as_deref().ok_or_else(|| {
+                    std::io::Error::other("--repository is required for this channel")
+                })
+            };
             let destination = match channel {
-                Channel::GithubPrivate | Channel::GithubIssue => {
-                    let (owner, name) = repository.ok_or_else(|| {
-                        std::io::Error::other("--repository is required for GitHub channels")
-                    })?;
-                    format!("{owner}/{name}")
-                }
                 Channel::Email => to
                     .clone()
                     .ok_or_else(|| std::io::Error::other("--to is required for email"))?,
+                Channel::GitlabConfidential | Channel::GitlabIssue => {
+                    disclosure::gitlab_project(repository()?)?.to_owned()
+                }
+                Channel::Bugzilla => {
+                    let (product, component) = disclosure::bugzilla_destination(repository()?)?;
+                    format!("{product}/{component}")
+                }
+                Channel::Jira => disclosure::jira_project(repository()?)?.to_owned(),
+                _ => {
+                    let (owner, name) =
+                        parse_repository(repository()?).map_err(std::io::Error::other)?;
+                    format!("{owner}/{name}")
+                }
             };
             if !confirm {
                 println!("Dry run: nothing was sent.");
@@ -2234,28 +2757,26 @@ fn run_disclosure(
                 println!("\nRe-run with --confirm to send exactly this report.");
                 return Ok(());
             }
-            match (channel, repository) {
-                (Channel::GithubPrivate, Some(repository)) => {
-                    let url = disclosure::submit_github_private(repository, &finding, &report)?;
-                    state.set_status(
-                        &id,
-                        &["approved"],
-                        "submitted",
-                        Some(&format!("github-private {url}")),
-                    )?;
-                    println!("Submitted privately: {}", terminal_text(&url));
+            let owner_and_name = || parse_repository(&destination).map_err(std::io::Error::other);
+            let receipt = match channel {
+                Channel::GithubPrivate => {
+                    disclosure::submit_github_private(owner_and_name()?, &finding, &report)?
                 }
-                (Channel::GithubIssue, Some(repository)) => {
-                    let url = disclosure::submit_github_issue(repository, &finding, &report)?;
-                    state.set_status(
-                        &id,
-                        &["approved"],
-                        "submitted",
-                        Some(&format!("github-issue {url}")),
-                    )?;
-                    println!("Opened issue: {}", terminal_text(&url));
+                Channel::GithubIssue => {
+                    disclosure::submit_github_issue(owner_and_name()?, &finding, &report)?
                 }
-                _ => {
+                Channel::GitlabConfidential => {
+                    disclosure::submit_gitlab(&destination, &finding, &report, true)?
+                }
+                Channel::GitlabIssue => {
+                    disclosure::submit_gitlab(&destination, &finding, &report, false)?
+                }
+                Channel::CodebergIssue => {
+                    disclosure::submit_forgejo(owner_and_name()?, &finding, &report)?
+                }
+                Channel::Bugzilla => disclosure::submit_bugzilla(&destination, &finding, &report)?,
+                Channel::Jira => disclosure::submit_jira(&destination, &finding, &report)?,
+                Channel::Email => {
                     let output = output.ok_or_else(|| {
                         std::io::Error::other("--output is required for the email draft")
                     })?;
@@ -2267,8 +2788,50 @@ fn run_disclosure(
                         terminal_text(&output.display().to_string()),
                         terminal_text(&id)
                     );
+                    return Ok(());
                 }
-            }
+            };
+            state.set_status(
+                &id,
+                &["approved"],
+                "submitted",
+                Some(&format!("{channel:?} {receipt}")),
+            )?;
+            println!("Submitted: {}", terminal_text(&receipt));
+        }
+        DisclosureCommand::Advisory { id, output } => {
+            let finding = state.get_finding(&id)?;
+            let trail = state.audit_trail(&id)?;
+            let submitted = trail
+                .iter()
+                .find(|entry| entry.action == "submitted")
+                .map(|entry| entry.created_at);
+            disclosure::advisory_allowed(&finding.status, submitted, now_unix())?;
+            let timeline = trail
+                .iter()
+                .filter_map(|entry| {
+                    let event = match entry.action.as_str() {
+                        "created" => "Found",
+                        "approved" => "Verified and approved for reporting",
+                        "submitted" => "Reported privately to the maintainers",
+                        "acknowledged" => "Maintainers acknowledged the report",
+                        "fixed" => "Fix released",
+                        "disclosed" => "Publicly disclosed",
+                        _ => return None,
+                    };
+                    let date = chrono::DateTime::from_timestamp(entry.created_at, 0)?.date_naive();
+                    Some(format!("- {date}: {event}"))
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let advisory = render_report(&finding, &ReportTemplate::Advisory)
+                .replace("{{timeline}}", &timeline);
+            write_new_file(&output, advisory.as_bytes())?;
+            state.record(&id, "advisory-drafted", Some(&output.display().to_string()))?;
+            println!(
+                "Wrote a public advisory draft to {}. Review it before publishing; do not include exploit code.",
+                terminal_text(&output.display().to_string())
+            );
         }
         DisclosureCommand::Status => {
             let submissions = state.submissions()?;
@@ -2305,6 +2868,53 @@ fn run_disclosure(
             }
         }
     }
+    Ok(())
+}
+
+/// Shows the responsible-use rules and, once accepted, writes a configuration file
+/// recording the acceptance. Website scans require it.
+fn init(
+    explicit_path: Option<PathBuf>,
+    accepted: bool,
+    project: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    println!(
+        "BugRaiser rules (full text: docs/RESPONSIBLE_USE.md):\n  1. Only test what you own or have written permission to test.\n  2. Do not exploit, access data, or degrade service.\n  3. Report privately first and follow coordinated disclosure.\n  4. Send one verified, deduplicated report at a time; never bulk-submit."
+    );
+    if !accepted {
+        return Err(std::io::Error::other(
+            "re-run with --accept-responsible-use to accept these rules and write the configuration",
+        )
+        .into());
+    }
+    let path = match (explicit_path, project) {
+        (Some(path), _) => path,
+        (None, true) => PathBuf::from("bugraiser.toml"),
+        (None, false) => home_dir()
+            .ok_or_else(|| std::io::Error::other("home directory is unavailable"))?
+            .join(".config/bugraiser/config.toml"),
+    };
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let contents = format!(
+        "version = 1\n\n[safety]\n# Recorded by `bugraiser init --accept-responsible-use`.\nresponsible_use_accepted = {}\n",
+        Utc::now().date_naive()
+    );
+    write_new_file(&path, contents.as_bytes()).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            std::io::Error::other(format!(
+                "{} already exists; add `responsible_use_accepted = YYYY-MM-DD` under [safety] instead",
+                path.display()
+            ))
+        } else {
+            error
+        }
+    })?;
+    println!("Wrote {}.", terminal_text(&path.display().to_string()));
     Ok(())
 }
 
@@ -2367,6 +2977,9 @@ fn load_config(explicit_path: Option<PathBuf>) -> Result<AppConfig, Box<dyn std:
         if parsed.api.port.is_some() {
             config.api.port = parsed.api.port;
         }
+        if parsed.safety.responsible_use_accepted.is_some() {
+            config.safety.responsible_use_accepted = parsed.safety.responsible_use_accepted;
+        }
     }
     Ok(config)
 }
@@ -2398,22 +3011,35 @@ async fn serve(
     state: AppState,
     configured_port: Option<u16>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let api_token = env::var("BUGRAISER_API_TOKEN").map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "BUGRAISER_API_TOKEN must be set to a random value of at least 32 ASCII characters",
-        )
-    })?;
-    if !(32..=4096).contains(&api_token.len())
-        || !api_token.bytes().all(|byte| byte.is_ascii_graphic())
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "BUGRAISER_API_TOKEN must be 32 to 4096 visible ASCII characters",
-        )
-        .into());
-    }
-    let state = state.with_api_token(Arc::from(api_token));
+    let state = match env::var("BUGRAISER_API_TOKEN") {
+        Ok(api_token) => {
+            if !(32..=4096).contains(&api_token.len())
+                || !api_token.bytes().all(|byte| byte.is_ascii_graphic())
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "BUGRAISER_API_TOKEN must be 32 to 4096 visible ASCII characters",
+                )
+                .into());
+            }
+            state.with_api_token(Arc::from(api_token))
+        }
+        Err(_)
+            if state
+                .list_users()?
+                .iter()
+                .any(|user| user.revoked_at.is_none()) =>
+        {
+            state
+        }
+        Err(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "set BUGRAISER_API_TOKEN to a random value of at least 32 ASCII characters, or add an API user with `bugraiser users add`",
+            )
+            .into());
+        }
+    };
     let port = match env::var("BUGRAISER_PORT") {
         Ok(value) => value.parse::<u16>()?,
         Err(_) => configured_port.unwrap_or(3000),
@@ -2792,7 +3418,10 @@ exclude = ["payments.example.com"]
         assert!(first.fingerprint.is_some());
         // The exact duplicate keeps no fingerprint instead of breaking the unique index.
         assert!(state.get_finding("b").unwrap().fingerprint.is_none());
-        assert_eq!(state.verify_audit().unwrap(), Ok(2));
+        assert!(matches!(
+            state.verify_audit(None).unwrap(),
+            AuditCheck::Intact { entries: 2, .. }
+        ));
         assert!(matches!(
             state.add_finding(NewFinding {
                 title: "Old".to_owned(),
@@ -2828,13 +3457,16 @@ exclude = ["payments.example.com"]
         let finding = state.add_finding(manual("Chain")).unwrap();
         state.decide_finding(&finding.id, "approved").unwrap();
         state.record(&finding.id, "handoff", Some("url")).unwrap();
-        assert_eq!(state.verify_audit().unwrap(), Ok(3));
+        assert!(matches!(
+            state.verify_audit(None).unwrap(),
+            AuditCheck::Intact { entries: 3, .. }
+        ));
         state
             .connection()
             .unwrap()
             .execute("UPDATE audit_log SET action = 'rejected' WHERE id = 2", [])
             .unwrap();
-        assert_eq!(state.verify_audit().unwrap(), Err(2));
+        assert_eq!(state.verify_audit(None).unwrap(), AuditCheck::Altered(2));
         state
             .connection()
             .unwrap()
@@ -2845,7 +3477,7 @@ exclude = ["payments.example.com"]
             .unwrap()
             .execute("DELETE FROM audit_log WHERE id = 2", [])
             .unwrap();
-        assert_eq!(state.verify_audit().unwrap(), Err(3));
+        assert_eq!(state.verify_audit(None).unwrap(), AuditCheck::Altered(3));
     }
 
     #[test]
@@ -2987,6 +3619,110 @@ MIIEvQIBADANBgkqhkiG9w0BAQEFAASC
         let fresh = AppState::open(":memory:").unwrap();
         let inputs = sarif_inputs(std::str::from_utf8(&exported).unwrap()).unwrap();
         assert_eq!(fresh.add_findings(inputs, None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn api_users_have_roles_rate_limits_and_attributed_audit_entries() {
+        let state = AppState::open(":memory:").unwrap();
+        let token = state.add_user("alice", Role::Viewer).unwrap();
+        assert!(state.add_user("alice", Role::Reviewer).is_err());
+        assert!(state.add_user("bad name", Role::Viewer).is_err());
+        assert_eq!(state.user_for_token(&token).unwrap().unwrap().0, "alice");
+        assert!(state.user_for_token("wrong").unwrap().is_none());
+        let reviewer = state.add_user("bob", Role::Reviewer).unwrap();
+        assert!(state.user_for_token(&reviewer).unwrap().unwrap().1 == Role::Reviewer);
+        assert!(state.revoke_user("alice").unwrap());
+        assert!(state.user_for_token(&token).unwrap().is_none());
+
+        for _ in 0..API_REQUESTS_PER_MINUTE {
+            assert!(state.within_rate_limit("bob"));
+        }
+        assert!(!state.within_rate_limit("bob"));
+        assert!(state.within_rate_limit("carol"));
+
+        let api = state.with_actor("api:bob");
+        let id = api.add_finding(manual("Attributed")).unwrap().id;
+        let actor: String = state
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT actor FROM audit_log WHERE finding_id = ?1",
+                [&id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(actor, "api:bob");
+        let AuditCheck::Intact { head, .. } = state.verify_audit(None).unwrap() else {
+            panic!("chain should verify");
+        };
+        state.decide_finding(&id, "approved").unwrap();
+        assert!(matches!(
+            state.verify_audit(Some(&head)).unwrap(),
+            AuditCheck::Intact { entries: 2, .. }
+        ));
+        assert_eq!(
+            state.verify_audit(Some(&"0".repeat(64))).unwrap(),
+            AuditCheck::AnchorMissing
+        );
+    }
+
+    #[test]
+    fn evidence_is_sealed_when_a_key_is_configured() {
+        let mut state = AppState::open(":memory:").unwrap();
+        let key = crypto::random_hex(32).unwrap();
+        state.evidence_key = Some(Arc::new(crypto::parse_key(&key).unwrap()));
+        let id = state.add_finding(manual("Sealed")).unwrap().id;
+        let evidence = state.add_evidence(&id, "steps password=hunter2").unwrap();
+        let stored: Vec<u8> = state
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT contents FROM evidence WHERE id = ?1",
+                [&evidence],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(crypto::is_sealed(&stored));
+        assert!(!String::from_utf8_lossy(&stored).contains("steps"));
+        assert_eq!(
+            state.export_evidence(&evidence).unwrap(),
+            "steps password=[REDACTED]"
+        );
+        state.evidence_key = None;
+        assert!(matches!(
+            state.export_evidence(&evidence),
+            Err(ApiError(StatusCode::BAD_REQUEST, _))
+        ));
+        state.evidence_key = Some(Arc::new(
+            crypto::parse_key(&crypto::random_hex(32).unwrap()).unwrap(),
+        ));
+        assert!(state.export_evidence(&evidence).is_err());
+    }
+
+    #[test]
+    fn config_and_authorization_accept_new_safety_fields() {
+        let config: AppConfig =
+            toml::from_str("version = 1\n[safety]\nresponsible_use_accepted = 2026-12-11\n")
+                .unwrap();
+        assert!(config.safety.responsible_use_accepted.is_some());
+        let authorization: AuthorizationFile = toml::from_str(
+            "version = 1\ntarget = \"a.example\"\nauthorized_by = \"o\"\ncontact = \"c\"\nvalid_from = 2026-01-01\nvalid_until = 2026-12-31\nevidence = \"e\"\n[scope]\ninclude = [\"a.example\"]\n",
+        )
+        .unwrap();
+        assert!(!authorization.allow_active);
+    }
+
+    #[test]
+    fn advisory_template_is_fully_rendered() {
+        let finding = Finding {
+            title: "Example".to_owned(),
+            status: "fixed".to_owned(),
+            ..Finding::default()
+        };
+        let advisory =
+            render_report(&finding, &ReportTemplate::Advisory).replace("{{timeline}}", "- x");
+        assert!(!advisory.contains("{{"));
+        assert!(advisory.contains("Draft only"));
     }
 
     #[test]

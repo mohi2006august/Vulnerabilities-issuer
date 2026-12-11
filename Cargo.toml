@@ -35,3 +35,8 @@ aws-lc-rs = "1.19"
 # CVSS 3.x and 4.0 base scoring (port of the FIRST reference calculator).
 cvss = { version = "3.0", default-features = false, features = ["std", "v3", "v4"] }
 thiserror = "2.0"
+# Already built for ureq; used directly for the website scanner's certificate check.
+rustls-platform-verifier = "0.7"
+# Diagnostics controlled by RUST_LOG.
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "std"] }
