@@ -167,7 +167,15 @@ pub(crate) async fn serve(
         Ok(value) => value.parse::<u16>()?,
         Err(_) => configured_port.unwrap_or(3000),
     };
-    let app = Router::new()
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let listener = tokio::net::TcpListener::bind(address).await?;
+    println!("BugRaiser API listening on http://{address}");
+    axum::serve(listener, router(state)).await?;
+    Ok(())
+}
+
+fn router(state: AppState) -> Router {
+    Router::new()
         .route("/api/v1/health", get(health))
         .route("/api/v1/findings", get(list_findings).post(create_finding))
         .route("/api/v1/findings/{id}", get(get_finding))
@@ -177,18 +185,180 @@ pub(crate) async fn serve(
             state.clone(),
             require_api_token,
         ))
-        .with_state(state);
-    let address = SocketAddr::from(([127, 0, 0, 1], port));
-    let listener = tokio::net::TcpListener::bind(address).await?;
-    println!("BugRaiser API listening on http://{address}");
-    axum::serve(listener, app).await?;
-    Ok(())
+        .with_state(state)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::HeaderValue;
+    use crate::store::API_REQUESTS_PER_MINUTE;
+    use axum::{body::Body, http::HeaderValue};
+    use tower::ServiceExt;
+
+    async fn call(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<&str>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut request = axum::http::Request::builder().method(method).uri(uri);
+        if let Some(token) = token {
+            request = request.header(AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let body = match body {
+            Some(body) => {
+                request = request.header("content-type", "application/json");
+                Body::from(body.to_owned())
+            }
+            None => Body::empty(),
+        };
+        let response = app
+            .clone()
+            .oneshot(request.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    #[tokio::test]
+    async fn routes_enforce_tokens_roles_limits_and_attribution() {
+        let state = AppState::open(":memory:").unwrap();
+        let viewer = state.add_user("viewer", Role::Viewer).unwrap();
+        let reviewer = state.add_user("reviewer", Role::Reviewer).unwrap();
+        let operator = "operator-token-0123456789abcdef0123";
+        let app = router(state.clone().with_api_token(Arc::from(operator)));
+        let finding = r#"{"title":"API finding","target":"local","scanner":"manual"}"#;
+        let status = |result: (StatusCode, serde_json::Value)| result.0;
+
+        assert_eq!(
+            status(call(&app, "GET", "/api/v1/findings", None, None).await),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            status(call(&app, "GET", "/api/v1/findings", Some("wrong"), None).await),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            status(call(&app, "GET", "/api/v1/health", Some(&viewer), None).await),
+            StatusCode::OK
+        );
+        assert_eq!(
+            status(
+                call(
+                    &app,
+                    "POST",
+                    "/api/v1/findings",
+                    Some(&viewer),
+                    Some(finding)
+                )
+                .await
+            ),
+            StatusCode::FORBIDDEN
+        );
+        let (created_status, created) = call(
+            &app,
+            "POST",
+            "/api/v1/findings",
+            Some(&reviewer),
+            Some(finding),
+        )
+        .await;
+        assert_eq!(created_status, StatusCode::CREATED);
+        assert_eq!(
+            status(
+                call(
+                    &app,
+                    "POST",
+                    "/api/v1/findings",
+                    Some(&reviewer),
+                    Some(finding)
+                )
+                .await
+            ),
+            StatusCode::CONFLICT
+        );
+        let id = created["id"].as_str().unwrap();
+        let (decided_status, decided) = call(
+            &app,
+            "POST",
+            &format!("/api/v1/findings/{id}/decision"),
+            Some(operator),
+            Some(r#"{"decision":"approved"}"#),
+        )
+        .await;
+        assert_eq!(
+            (decided_status, decided["status"].as_str()),
+            (StatusCode::OK, Some("approved"))
+        );
+        let (_, detail) = call(
+            &app,
+            "GET",
+            &format!("/api/v1/findings/{id}"),
+            Some(&viewer),
+            None,
+        )
+        .await;
+        let actors = detail["audit"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["actor"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(actors, ["api:reviewer", "api:operator"]);
+        assert_eq!(
+            status(call(&app, "GET", "/api/v1/findings/missing", Some(&viewer), None).await),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status(
+                call(
+                    &app,
+                    "GET",
+                    "/api/v1/findings?limit=101",
+                    Some(&viewer),
+                    None
+                )
+                .await
+            ),
+            StatusCode::BAD_REQUEST
+        );
+        let oversized = format!(
+            r#"{{"title":"{}","target":"t","scanner":"s"}}"#,
+            "x".repeat(70 * 1024)
+        );
+        assert_eq!(
+            status(
+                call(
+                    &app,
+                    "POST",
+                    "/api/v1/findings",
+                    Some(&reviewer),
+                    Some(&oversized)
+                )
+                .await
+            ),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+
+        state.revoke_user("viewer").unwrap();
+        assert_eq!(
+            status(call(&app, "GET", "/api/v1/health", Some(&viewer), None).await),
+            StatusCode::UNAUTHORIZED
+        );
+        let mut last = StatusCode::OK;
+        for _ in 0..API_REQUESTS_PER_MINUTE {
+            last = status(call(&app, "GET", "/api/v1/health", Some(&reviewer), None).await);
+        }
+        assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+    }
 
     #[test]
     fn api_requires_an_exact_bearer_token() {

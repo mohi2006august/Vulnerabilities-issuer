@@ -43,6 +43,7 @@ All notable changes are documented here. The format follows
 - SARIF import falls back to rule-level severity, skips suppressed and non-failing results, accepts `null` results, and restores every field from BugRaiser's own export.
 - The evidence quota counts bytes; the database waits for concurrent writers instead of failing; exports and drafts are created with owner-only permissions on Unix.
 - Errors print as plain messages.
+- Integration tests: the API router is exercised in-process (tokens, roles, 401/403/404/409/413/429, audit attribution) and the CLI binary end to end without network access (review, import/export, offline scans, init and scope gating, the raise gates, stop, SBOM export).
 - `src/main.rs` is split into `store`, `api`, `cli`, `config`, `authz`, `report`, and `redact` modules with no behavior change.
 
 ## Release process
