@@ -2,6 +2,7 @@
 //! redaction, validation, deduplication, and human-review queue as manual findings.
 
 pub(crate) mod deps;
+pub(crate) mod plugins;
 pub(crate) mod sbom;
 pub(crate) mod secrets;
 pub(crate) mod tools;

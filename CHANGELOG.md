@@ -44,6 +44,7 @@ All notable changes are documented here. The format follows
 - The evidence quota counts bytes; the database waits for concurrent writers instead of failing; exports and drafts are created with owner-only permissions on Unix.
 - Errors print as plain messages.
 - Integration tests: the API router is exercised in-process (tokens, roles, 401/403/404/409/413/429, audit attribution) and the CLI binary end to end without network access (review, import/export, offline scans, init and scope gating, the raise gates, stop, SBOM export).
+- `scan plugin`: runs external plugins over the stdin/stdout JSON protocol in docs/PLUGIN_GUIDE.md with a cleared environment, private working directory, timeout, and output limits; network and authorization-requiring plugins are refused for now.
 - API routes for review workflows: disclosure progress, Markdown report drafts, evidence (reviewers only), disclosure status, duplicate suggestions, audit verification with anchors, and JSON/SARIF import with an 8 MiB limit.
 - Fuzzing: cargo-fuzz targets for lockfiles and package lists, tool reports, SBOMs, website responses, text handling, and imports (`fuzz/`), a stable-Rust smoke test that replays seeds and mutations (`tests/fuzz_smoke.rs`), and a CI fuzz job. The crate is now a library plus a thin `bugraiser` binary, so fuzz targets can call the parsers; entry points exist only with the `fuzzing` feature.
 - `src/main.rs` is split into `store`, `api`, `cli`, `config`, `authz`, `report`, and `redact` modules with no behavior change.

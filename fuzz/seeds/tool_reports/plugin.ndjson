@@ -1,0 +1,3 @@
+﻿{"title":"Hardcoded password","kind":"vulnerability","location":{"file":"app/config.py","line":14},"severity":{"label":"high"},"confidence":0.8,"references":["CVE-2021-1"]}
+not json
+{"title":"t","severity":"low"}

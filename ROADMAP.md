@@ -38,7 +38,7 @@ Dates are targets, not promises. Start from the safest, highest-value pieces.
 - [ ] Vendor contact discovery and routing (repository and website routing done; package-registry and CNA contacts pending)
 
 ## Milestone 4: Ecosystem (weeks 19–26)
-- [ ] Plugin SDK and registry
+- [ ] Plugin SDK and registry (external plugin protocol and runner done; Rust SDK crate, OS sandboxing, network proxy, and registry pending)
 - [x] GitLab, Codeberg, Bugzilla, Jira adapters
 - [ ] HackerOne / Bugcrowd integration (draft only)
 - [ ] Release automation (cargo-dist): signed binaries, checksums, crates.io publish

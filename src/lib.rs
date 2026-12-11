@@ -121,7 +121,8 @@ pub mod fuzzing {
         let _ = deps::Package::from_component(text);
     }
 
-    /// Reports written by external tools: SARIF, Trivy JSON, and gitleaks JSON.
+    /// Reports written by external tools: SARIF, Trivy JSON, gitleaks JSON, plugin
+    /// output, and plugin manifests.
     pub fn tool_reports(data: &[u8]) {
         let Some(text) = text(data) else {
             return;
@@ -130,6 +131,8 @@ pub mod fuzzing {
         let _ = crate::report::sarif_inputs(text);
         let _ = tools::trivy_findings(text, root);
         let _ = tools::gitleaks_findings(text, root);
+        let _ = crate::scan::plugins::findings_from_output("fuzz", "/repo", text);
+        let _ = crate::scan::plugins::Manifest::parse(text);
     }
 
     /// CycloneDX and SPDX documents and package URLs.

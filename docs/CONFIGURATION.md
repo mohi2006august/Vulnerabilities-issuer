@@ -41,6 +41,7 @@ Currently supported keys are `version`, `storage.path`, `api.port`, and `safety.
 | `bugraiser scan site <url> --authorization <file> [--active]` | TLS certificate and passive website checks inside an authorization scope; `--active` adds the reflection probe and needs `allow_active = true` in the authorization file |
 | `bugraiser scan host` | Installed pip, global npm, cargo, and Debian/Ubuntu/Alpine/AlmaLinux/Rocky system packages against OSV |
 | `bugraiser scan sbom <file>` | Packages in a CycloneDX or SPDX JSON SBOM against OSV |
+| `bugraiser scan plugin <manifest> <path>` | Run an external plugin ([PLUGIN_GUIDE.md](PLUGIN_GUIDE.md)) over a local path |
 | `bugraiser sbom export <path> --output <file>` | CycloneDX 1.5 JSON SBOM of the lockfiles under a path |
 | `bugraiser intel lookup <id>` | Advisory details, CVSS score, EPSS, and CISA KEV status |
 | `bugraiser intel duplicates` | Stored findings that look like the same issue |

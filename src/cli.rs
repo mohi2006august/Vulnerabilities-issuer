@@ -165,6 +165,14 @@ pub(crate) enum ScanCommand {
         #[arg(long, default_value_t = 0.0)]
         min_confidence: f64,
     },
+    /// Run an external plugin (see docs/PLUGIN_GUIDE.md) over a local path.
+    Plugin {
+        /// The plugin's bugraiser-plugin.toml.
+        manifest: PathBuf,
+        path: PathBuf,
+        #[arg(long, default_value_t = 0.0)]
+        min_confidence: f64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -912,6 +920,18 @@ pub(crate) fn run_scan(
             }
             if !sources.is_empty() {
                 store_scan(state, deps::scan(&sources)?, min_confidence, "host scan")?;
+            }
+        }
+        ScanCommand::Plugin {
+            manifest,
+            path,
+            min_confidence,
+        } => {
+            let (findings, failure) = scan::plugins::scan(&manifest, &path)?;
+            println!("The plugin reported {} findings.", findings.len());
+            store_scan(state, findings, min_confidence, "plugin scan")?;
+            if let Some(failure) = failure {
+                return Err(std::io::Error::other(terminal_text(&failure)).into());
             }
         }
         ScanCommand::Sbom {

@@ -7,7 +7,7 @@ BugRaiser supports two kinds of scanner plugins:
 | **Built-in / crate plugin** | Rust, using `bugraiser-sdk` | Fast, deep integration, official scanners |
 | **External plugin** | Anything | Wrapping existing tools, quick experiments |
 
-> The SDK API below is a **draft** and will change before 1.0.
+> **Status:** external plugins (any language) work today with `bugraiser scan plugin <manifest> <path>`. The Rust crate API (`bugraiser-sdk`) below is a **draft** and not published yet.
 
 ## Rules every plugin must follow
 
@@ -108,6 +108,12 @@ pub fn register(registry: &mut bugraiser_sdk::Registry) {
 
 An external plugin is an executable plus a manifest. BugRaiser starts it as a subprocess, writes one JSON request to its stdin, and reads findings as newline-delimited JSON from stdout. Logs go to stderr.
 
+```sh
+bugraiser scan plugin ./my-scanner/bugraiser-plugin.toml ./project
+```
+
+Command parts that start with `./` are files in the manifest's directory (the program, or a script it runs, as in `command = ["python", "./scan.py"]`); bare names such as `python` are found on `PATH`. Plugins that set `network = true` or `requires_authorization = true` are refused until the scoped proxy described below exists.
+
 ### Manifest
 
 ```toml
@@ -148,7 +154,7 @@ command = ["./my-scanner"]
 
 ### Sandboxing
 
-External plugins run with a minimal environment (no inherited tokens), a working directory limited to the scan target, a timeout, and, where the OS supports it, filesystem and network restrictions (Landlock/seccomp on Linux, sandbox profiles on macOS). Sandboxing is best-effort. Only install plugins you trust.
+External plugins run with a minimal environment (`PATH`, home, temporary-directory, locale, and proxy variables only, so tokens are not inherited), in a private temporary working directory (not the scan target, so files in the target cannot change how the plugin runs), with a 300-second timeout after which the plugin's whole process tree is stopped, and `bugraiser stop` support. Output is limited to 32 MiB and 500 findings; text fields are truncated, severities may be a string or `{"label": ...}`, unknown `kind` values become `vulnerability`, `references` keep only advisory IDs, and lines that are not valid findings are skipped and reported. Operating-system filesystem and network restrictions (Landlock/seccomp on Linux, sandbox profiles on macOS) are not implemented yet, so only install plugins you trust.
 
 ## Publishing
 
